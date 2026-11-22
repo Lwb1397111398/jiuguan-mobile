@@ -608,6 +608,78 @@ class GlobalStore:
                          (new_name, old_name))
         return cur.rowcount or 0
 
+    # -- 思考档位探测 / 自动降级（2026-11-22）--
+
+    def _probe_json(self, profile_id: int) -> dict:
+        """读档案的 reasoning_probe（坏 JSON 一律当空，绝不让配置问题中断生成）。"""
+        row = self._one("SELECT reasoning_probe FROM model_profiles WHERE id=?",
+                        (profile_id,))
+        raw = str((row or {}).get("reasoning_probe") or "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def set_profile_reasoning(self, profile_id: int, mode: str, *,
+                              probe_patch: dict | None = None) -> int:
+        """只改思考档位（可选浅合并 probe），返回受影响行数。
+
+        **不能拿 `save_profile` 做部分更新**：它的 UPDATE 会写全部字段，
+        未提供的 base_url / model / api_key 会被写成默认空值（历史坑）。
+        """
+        try:
+            pid = int(profile_id or 0)
+        except (TypeError, ValueError):
+            return 0
+        if not pid:
+            return 0
+        probe = self._probe_json(pid)
+        if isinstance(probe_patch, dict) and probe_patch:
+            probe.update(probe_patch)
+        cur = self._exec(
+            "UPDATE model_profiles SET reasoning_mode=?, reasoning_probe=? WHERE id=?",
+            (str(mode or "max"),
+             json.dumps(probe, ensure_ascii=False) if probe else "", pid))
+        return cur.rowcount or 0
+
+    def set_profile_reasoning_probe(self, profile_id: int, probe: dict) -> int:
+        """整体覆盖 probe（一次探测完成时用）。"""
+        try:
+            pid = int(profile_id or 0)
+        except (TypeError, ValueError):
+            return 0
+        if not pid:
+            return 0
+        payload = probe if isinstance(probe, dict) else {}
+        cur = self._exec(
+            "UPDATE model_profiles SET reasoning_probe=? WHERE id=?",
+            (json.dumps(payload, ensure_ascii=False) if payload else "", pid))
+        return cur.rowcount or 0
+
+    def clear_profile_reasoning_downgrade(self, profile_id: int) -> int:
+        """只删 probe 里的 downgrade 段（用户手动改档 / 恢复原档后调用）。
+
+        探测历史（tested/supported/best）保留 —— 那是渠道能力证据，不该被
+        「我不想降档」这个动作抹掉。
+        """
+        try:
+            pid = int(profile_id or 0)
+        except (TypeError, ValueError):
+            return 0
+        if not pid:
+            return 0
+        probe = self._probe_json(pid)
+        if "downgrade" not in probe:
+            return 0
+        probe.pop("downgrade", None)
+        cur = self._exec(
+            "UPDATE model_profiles SET reasoning_probe=? WHERE id=?",
+            (json.dumps(probe, ensure_ascii=False) if probe else "", pid))
+        return cur.rowcount or 0
+
     def _migrate_jailbreak_match_to_profiles(self):
         """一次性（2026-09-10）：旧「破甲 → 适配模型关键词」映射 → 落到各模型档案上。
 
@@ -1187,6 +1259,9 @@ class GlobalStore:
         sort_seq = int((self._one("SELECT COALESCE(MAX(sort_order), 0) AS m FROM model_profiles")
                         or {"m": 0})["m"]) + 1
         if profile_id:
+            old_row = self._one("SELECT reasoning_mode FROM model_profiles WHERE id=?",
+                                (profile_id,))
+            old_mode = str((old_row or {}).get("reasoning_mode") or "")
             self._exec(
                 "UPDATE model_profiles SET name=?,base_url=?,api_key=?,model=?,context_length=?,"
                 " input_price=?,output_price=?,currency=?,max_tokens=?,timeout=?,temperature=?,"
@@ -1198,6 +1273,11 @@ class GlobalStore:
                  int(data.get("timeout", 120)), float(data.get("temperature", 0.8)),
                  data.get("reasoning_mode", "max"), data.get("max_output_mode", "auto"),
                  data.get("jailbreak", ""), rpm, profile_id))
+            # 2026-11-22：用户手动改档 = 明确表达「我不要之前那个自动降级结果」，
+            # 清掉降级标（探测到的渠道能力证据保留）。桌面与手机都走这里，天然一致。
+            new_mode = str(data.get("reasoning_mode", "max") or "max")
+            if old_mode and new_mode != old_mode:
+                self.clear_profile_reasoning_downgrade(profile_id)
             return profile_id
         cur = self._exec(
             "INSERT INTO model_profiles(name,base_url,api_key,model,context_length,input_price,output_price,"

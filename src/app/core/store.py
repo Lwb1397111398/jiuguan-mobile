@@ -3285,6 +3285,18 @@ class ProjectStore(QObject):
         """模型页拖拽排序：按传入顺序持久化（委托全局库）。"""
         self.gstore.reorder_profiles(ordered_ids)
 
+    def set_profile_reasoning(self, profile_id: int, mode: str, *,
+                              probe_patch: dict | None = None) -> int:
+        """只改思考档位（自动降级 / 探测后写回用；不走全字段 save_profile）。"""
+        return self.gstore.set_profile_reasoning(profile_id, mode,
+                                                probe_patch=probe_patch)
+
+    def set_profile_reasoning_probe(self, profile_id: int, probe: dict) -> int:
+        return self.gstore.set_profile_reasoning_probe(profile_id, probe)
+
+    def clear_profile_reasoning_downgrade(self, profile_id: int) -> int:
+        return self.gstore.clear_profile_reasoning_downgrade(profile_id)
+
     # ---------- 任务角色（全局） ----------
 
     def list_routes(self) -> list[dict]:
@@ -3333,7 +3345,8 @@ class ProjectStore(QObject):
                 prompt_tokens: int, completion_tokens: int, cost: float,
                 status: str = "ok", error: str = "", duration_ms: int = 0,
                 finish_reason: str = "", thinking: str = "",
-                reasoning_tokens: int = 0, task_text: str = "") -> int:
+                reasoning_tokens: int = 0, task_text: str = "",
+                reasoning_trace: str = "") -> int:
         """写一条请求日志。
 
         finish_reason（2026-11-05）：本次请求的原始终止原因（stop/length/
@@ -3353,17 +3366,21 @@ class ProjectStore(QObject):
         task_text（2026-11-05）：任务指令原文，供「日志续写」重新组装。
         prompt 是模块拼接后的全文，没有原始 task——从旧日志只能按模块边界反推
         （pipeline.parse_log_task），新日志有原文就不必反推。
+
+        reasoning_trace（2026-11-22）：思考档位留痕，一句话：「选的是什么 / 实际
+        发了什么 / 降过几级 / 为什么降」。由 `reasoning.describe_trace(resp)` 生成。
         """
         # 全文落库，绝不截断：日志续写会把这份思考原样拼回任务指令，
         # 少一个字模型就可能另起炉灶重新规划（老板 2026-11-05）。
         think = thinking or ""
         cur = self._exec(
             "INSERT INTO request_logs(time,role,model,prompt,response,prompt_tokens,completion_tokens,"
-            " cost,status,error,duration_ms,finish_reason,thinking,reasoning_tokens,task_text)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " cost,status,error,duration_ms,finish_reason,thinking,reasoning_tokens,task_text,"
+            " reasoning_trace)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (db.now(), role, model, prompt, response, prompt_tokens, completion_tokens,
              cost, status, error, duration_ms, finish_reason or "", think,
-             int(reasoning_tokens or 0), task_text or ""))
+             int(reasoning_tokens or 0), task_text or "", reasoning_trace or ""))
         self._prune_logs()
         return cur.lastrowid
 

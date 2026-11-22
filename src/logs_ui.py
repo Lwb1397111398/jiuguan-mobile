@@ -182,6 +182,10 @@ def logs_view(page, session, on_refresh=None):
                 f"{name_of.get(log.get('role'), log.get('role') or '-')}"
                 f" ｜ 模型 {log.get('model') or '-'} ｜ {STATUS_TEXT.get(st, st)}"
                 + (f" ｜ 终止 {log.get('finish_reason')}" if log.get("finish_reason") else "")
+                # 思考档位留痕（2026-11-22，与桌面 LogDetailDialog 同字段同位置）：
+                # 降级时形如 max→high，摘字段时形如 max×reasoning_effort
+                + (f" ｜ 思考档位 {log.get('reasoning_trace')}"
+                   if log.get("reasoning_trace") else "")
                 + f" ｜ 输入 {fmt_tokens(log.get('prompt_tokens', 0))} / "
                 f"输出 {fmt_tokens(log.get('completion_tokens', 0))} tok ｜ "
                 f"费用 {float(log.get('cost') or 0):.4f} 元 ｜ "

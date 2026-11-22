@@ -4,11 +4,14 @@
 与桌面版「⚙ 模型」页对齐：档案含服务模板、思考模式、输出模式、超时、破甲绑定、
 单价；路由含绑定档案、温度、锁定、角色提示词、备用渠道链。
 """
+import json
+
 import flet as ft
 
 import theme as T
 from widgets import section, hint, toast, empty, confirm, page_header
 from bridge import run_bg
+from app.core import reasoning as _reasoning
 
 # 与桌面 app/ui/dialogs.py 的 SERVICE_TEMPLATES 一致（自动填地址/模型/单价）
 SERVICE_TEMPLATES = {
@@ -33,11 +36,14 @@ SERVICE_TEMPLATES = {
 
 # 档位只写名字（2026-11-05 老板）：括号里的说明是按单一渠道实测写死的，
 # 各 API 渠道对 最大/高/中/低 的定义与思考量差别很大，不能拿一家标注通用下拉。
+# 2026-11-22 七档化，**降序**排列：默认的「最大」仍在第一项，往下逐级减弱。
 REASONING_OPTIONS = [
     ("最大", "max"),
+    ("极高", "xhigh"),
     ("高", "high"),
     ("中", "medium"),
     ("低", "low"),
+    ("极低", "minimal"),
     ("关闭", "off"),
 ]
 
@@ -117,6 +123,30 @@ class ModelsPage:
             return "不注入"
         return v
 
+    @staticmethod
+    def _reasoning_pill(profile: dict) -> tuple:
+        """思考档位徽章：(文案, 颜色, 提示)。
+
+        自动降过档时文案带「↓」并改橙色——这是「你选的那档渠道不认，已替你
+        降级」的唯一可见信号（桌面模型页同一判据、同一形状）。
+        """
+        p = profile or {}
+        mode = _reasoning.normalize_level(p.get("reasoning_mode"))
+        label = _reasoning.LEVEL_LABELS.get(mode, mode or "最大")
+        try:
+            probe = json.loads(p.get("reasoning_probe") or "{}")
+        except (TypeError, ValueError):
+            probe = {}
+        dg = (probe or {}).get("downgrade") or {}
+        if dg.get("from") and str(dg.get("to") or "") == mode:
+            want = _reasoning.LEVEL_LABELS.get(str(dg["from"]), str(dg["from"]))
+            tip = "你选的是「%s」，渠道不认这个档位，已自动降为「%s」" % (want, label)
+            if dg.get("at"):
+                tip += "（%s）" % dg["at"]
+            tip += "。打开档案点「恢复原档」可以改回去。"
+            return ("思考：" + label + " ↓", T.warn(), tip)
+        return ("思考：" + label, T.muted(), "")
+
     def _jailbreak_options(self):
         """破甲下拉选项：跟随全局（当前：X）/ 不注入 / 各套破甲名。"""
         g = self.gstore
@@ -160,6 +190,43 @@ class ModelsPage:
         ctx = T.field("", str(p.get("context_length") or 1000000), dense=True)
         reasoning = T.select("", str(p.get("reasoning_mode") or "max"),
                              [(k, t) for t, k in REASONING_OPTIONS])
+        # 思考档位真实映射（2026-11-22 与桌面同步）：旧版只写一句「最大=渠道最高档」，
+        # 而各家默认档普遍不是最高档（Gemini 4 Neon 默认 HIGH、GPT-5.2 默认 medium），
+        # 降级/探测之后老板更需要知道自己这一档到底会发什么。
+        reasoning_hint = ft.Text("", size=11, color=T.muted())
+        probe_hint = ft.Text("", size=11, color=T.muted(), visible=False)
+        probe_cache = {"probe": None}   # 新建档案还没 id 时，探测结果先留内存
+
+        def _reasoning_family() -> str:
+            return _reasoning.family_of(
+                (base_url.value or "").strip(), (model.value or "").strip(),
+                str(p.get("reasoning_family") or ""))
+
+        def _sync_reasoning_hint(ev=None):
+            fam = _reasoning_family()
+            plan = _reasoning.plan(reasoning.value or "max", fam)
+            text = _reasoning.describe(plan)
+            levels = [x for x in _reasoning.LEVELS
+                      if x in (_reasoning.spec(fam).get("levels") or ())]
+            if levels:
+                text += "。这家支持：" + " / ".join(
+                    _reasoning.LEVEL_LABELS[x] for x in levels)
+            else:
+                text += "。这家只认思考开关，不认具体档位"
+            text += "。各渠道对同一档位的实际思考量差别很大，按实测表现选。"
+            reasoning_hint.value = text
+            _safe_update()
+
+        def _safe_update():
+            try:
+                self.page.update()
+            except Exception:
+                pass
+
+        reasoning.on_select = _sync_reasoning_hint
+        base_url.on_change = _sync_reasoning_hint
+        model.on_change = _sync_reasoning_hint
+        _sync_reasoning_hint()   # 打开就显示当前映射，不必先动一下控件
         out_mode = T.select("", str(p.get("max_output_mode") or "auto"),
                             [("auto", "自动（程序按任务给足上限）"),
                              ("manual", "手动设置上限")])
@@ -246,10 +313,17 @@ class ModelsPage:
                 toast(self.page, "请填写接口地址", error=True)
                 return
             try:
-                g.save_profile(data, p.get("id"))
+                pid = g.save_profile(data, p.get("id"))
             except Exception as ex:
                 toast(self.page, f"保存失败：{ex}", error=True)
                 return
+            # 新建档案的探测结果只在内存里（那时还没有 id），保存拿到 id 后补写，
+            # 否则这一次探测白做（与桌面 _save_pending_probe 同语义）。
+            if probe_cache.get("probe") and pid:
+                try:
+                    g.set_profile_reasoning_probe(pid, probe_cache["probe"])
+                except Exception:
+                    pass
             self.page.pop_dialog()
             toast(self.page, "档案已保存")
             self._refresh()
@@ -294,6 +368,97 @@ class ModelsPage:
                 self._pick_model(models, ctx, model, name)
             run_bg(self.page, job, done)
 
+        def _apply_probe(probe):
+            """展示探测结果；只有「现在选的这档不被支持」时才自动改档位。"""
+            if not isinstance(probe, dict) or not probe.get("tested"):
+                toast(self.page, "探测没有拿到结果（渠道可能拒绝了这个极短请求）",
+                      error=True)
+                return
+            parts = []
+            for item in probe["tested"]:
+                label = _reasoning.LEVEL_LABELS.get(item.get("level"),
+                                                   item.get("level") or "?")
+                if item.get("ok"):
+                    parts.append("%s ✓ %sms" % (label, item.get("ms", 0)))
+                else:
+                    err = (item.get("error") or "").strip()
+                    parts.append("%s ✗ %s%s" % (label, item.get("status") or "",
+                                                (" " + err) if err else ""))
+            text = " ｜ ".join(parts)
+            if probe.get("aborted"):
+                # 额度/认证/上游故障中断：不下结论，免得把一次余额问题记成「不支持」
+                text = "探测中断：%s（已测：%s）" % (probe["aborted"], text)
+            probe_hint.value = text
+            probe_hint.visible = True
+            _safe_update()
+
+            pid = p.get("id")
+            if not pid:
+                probe_cache["probe"] = probe   # 还没保存，等 _save 拿到 id 再落库
+            else:
+                try:
+                    g.set_profile_reasoning_probe(pid, probe)
+                except Exception:
+                    return
+            supported = probe.get("supported") or []
+            cur = reasoning.value or "max"
+            if supported and cur not in supported and probe.get("best"):
+                best = probe["best"]
+                reasoning.value = best
+                if pid:
+                    try:
+                        g.set_profile_reasoning(pid, best)
+                    except Exception:
+                        pass
+                toast(self.page, "「%s」这家渠道不支持，已改成「%s」"
+                      % (_reasoning.LEVEL_LABELS.get(cur, cur),
+                         _reasoning.LEVEL_LABELS.get(best, best)))
+                _sync_reasoning_hint()
+
+        def _probe_reasoning(ev):
+            data = _collect()
+            if not data.get("base_url") or not data.get("model"):
+                toast(self.page, "请先填写接口地址和模型名", error=True)
+                return
+            toast(self.page, "正在逐档探测（最多 6 次极短请求，可能要等几十秒）…")
+
+            def job():
+                from app.core.api import LLMClient
+                return LLMClient({**data, "max_output_mode": "auto",
+                                  "max_tokens": 64}).probe_reasoning()
+
+            run_bg(self.page, job, _apply_probe)
+
+        def _restore_reasoning(ev):
+            """恢复成自动降级前手选的那一档（不是固定回「最大」）。"""
+            pid = p.get("id")
+            if not pid:
+                toast(self.page, "新档案还没保存，没有可恢复的原档", error=True)
+                return
+            try:
+                probe = json.loads((g.get_profile(pid) or {}).get("reasoning_probe")
+                                   or "{}")
+            except (TypeError, ValueError):
+                probe = {}
+            downgrade = (probe or {}).get("downgrade") or {}
+            original = str(downgrade.get("from") or "max")
+            try:
+                g.set_profile_reasoning(pid, original)
+                g.clear_profile_reasoning_downgrade(pid)
+            except Exception as ex:
+                toast(self.page, f"恢复失败：{ex}", error=True)
+                return
+            try:
+                from app.core.diagnostics import clear_issue
+                clear_issue("reasoning_downgrade_%s" % pid)
+            except Exception:
+                pass
+            reasoning.value = original
+            note = "" if downgrade.get("from") else "（没有原档记录，按默认「最大」恢复）"
+            toast(self.page, "已恢复为「%s」%s"
+                  % (_reasoning.LEVEL_LABELS.get(original, original), note))
+            _sync_reasoning_hint()
+
         form = ft.Column([
             _lbl("服务模板（自动填地址/模型/单价）", tpl_dd),
             _lbl("档案名称", name),
@@ -307,6 +472,14 @@ class ModelsPage:
             _lbl("上下文长度（token）", ctx),
             section("思考与输出"),
             _lbl("思考模式", reasoning),
+            reasoning_hint,
+            ft.Row([
+                T.ghost("探测档位", icon=ft.Icons.SCIENCE_OUTLINED,
+                        on_click=_probe_reasoning),
+                T.ghost("恢复原档", icon=ft.Icons.UNDO,
+                        on_click=_restore_reasoning),
+            ], spacing=T.GAP_S, wrap=True),
+            probe_hint,
             _lbl("输出模式", out_mode),
             _lbl("手动最大输出 token（输出模式=手动时生效）", max_tokens),
             _lbl("超时（秒）", timeout),
@@ -683,6 +856,10 @@ class ModelsPage:
 
         cards = []
         for p in g.list_profiles():
+            _rz_text, _rz_color, _rz_tip = self._reasoning_pill(p)
+            _rz_pill = T.pill(_rz_text, _rz_color)
+            if _rz_tip:
+                _rz_pill.tooltip = _rz_tip
             cards.append(T.card(ft.Column([
                 ft.Row([
                     ft.Container(ft.Icon(ft.Icons.SMART_TOY, color=T.brand(),
@@ -705,6 +882,7 @@ class ModelsPage:
                         max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                 ft.Row([
                     T.pill("破甲：" + self._jailbreak_label(p)),
+                    _rz_pill,
                     ft.Text(f"上下文 {p.get('context_length') or 0} ｜ "
                             f"单价 {p.get('input_price') or 0}/"
                             f"{p.get('output_price') or 0} {p.get('currency') or '元'}",

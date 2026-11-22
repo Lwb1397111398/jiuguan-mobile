@@ -297,7 +297,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
   finish_reason     TEXT NOT NULL DEFAULT '',
   thinking          TEXT,
   reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
-  task_text         TEXT
+  task_text         TEXT,
+  reasoning_trace   TEXT NOT NULL DEFAULT ''   -- 思考档位留痕（实际发了什么/降了几级）
 );
 
 -- 锁定项：注入时带"不可更改"标注
@@ -481,6 +482,7 @@ CREATE TABLE IF NOT EXISTS model_profiles (
   jailbreak      TEXT NOT NULL DEFAULT '',  -- 该档案使用的破甲名（''=跟随全局当前破甲；'__none__'=不注入）
   rpm            INTEGER NOT NULL DEFAULT 0,  -- 每分钟请求上限（0=不限）；渠道限流小的中转站必须配
   sort_order     INTEGER NOT NULL DEFAULT 0,  -- 模型页拖拽排序（0=未排序，与旧版按 id 排等价）
+  reasoning_probe TEXT NOT NULL DEFAULT '',   -- 思考档位探测/降级记录（JSON；空串=从未探测）
   created_at     TEXT NOT NULL
 );
 
@@ -584,6 +586,13 @@ def _ensure_global_model_profile_columns(conn: sqlite3.Connection) -> None:
         # 2026-11-07：模型页拖拽排序。旧库全 0，list_profiles 按 sort_order, id 排序时
         # 与旧版「按 id」结果一致，免数据迁移；拖拽后写入 1..n。
         conn.execute("ALTER TABLE model_profiles ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+    if "reasoning_probe" not in columns:
+        # 2026-11-22：思考档位七档化。存探测结果与自动降级记录，JSON 形如
+        # {"family":"glm53","at":"...","tested":[...],"supported":[...],
+        #  "best":"max","off":"forced","downgrade":{"from":"max","to":"high","at":"...","source":"auto"}}
+        # 空串 = 从未探测、从未降级。放行内而不是 meta 键：list_profiles 的 SELECT *
+        # 一次带走（手机零改动），删档案不留孤儿键，云同步整库 LWW 天然一致。
+        conn.execute("ALTER TABLE model_profiles ADD COLUMN reasoning_probe TEXT NOT NULL DEFAULT ''")
     conn.commit()
 
 
@@ -842,3 +851,12 @@ def _ensure_request_log_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE request_logs ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0")
     if "task_text" not in columns:
         conn.execute("ALTER TABLE request_logs ADD COLUMN task_text TEXT")
+    if "reasoning_trace" not in columns:
+        # 2026-11-22：思考档位留痕。一句话记清「档案选的是什么 / 实际发了什么 /
+        # 降过几级 / 为什么降」，形如
+        #   "glm53 req=max eff=high | max→high(400 value)"
+        # 否则「正文怎么突然变短/变长」只能猜是模型心情。故意存字符串而不是
+        # 拆四个字段：add_log 已有 14 个参数，再拆必然爆炸；结构化数据留在
+        # model_profiles.reasoning_probe 里给程序用。
+        conn.execute(
+            "ALTER TABLE request_logs ADD COLUMN reasoning_trace TEXT NOT NULL DEFAULT ''")

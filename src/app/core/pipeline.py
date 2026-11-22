@@ -11,6 +11,9 @@ import time
 import hashlib
 
 from .api import LLMClient, ApiError, estimate_cost
+from . import db
+from . import reasoning as _reasoning
+from .diagnostics import record_issue
 from .assembler import Assembler
 from .chapter_outline import (chapter_outline_text, outline_draft_text,
                               split_outline_points, strip_whole_line_bold)
@@ -3735,7 +3738,14 @@ class Pipeline:
             reasoning_tokens=int(resp.get("reasoning_tokens") or 0),
             # 任务指令原文：日志续写要用它重新组装（旧日志只能从 prompt 里按
             # 模块边界反推，见 pipeline.parse_log_task）。
-            task_text=task_instruction or "")
+            task_text=task_instruction or "",
+            # 思考档位留痕（2026-11-22）：档案选了什么 / 实际发了什么 / 降了几级。
+            # 没有它，「正文怎么突然变短了」只能猜是模型心情。
+            reasoning_trace=_reasoning.describe_trace(resp))
+        # 渠道不认档案选的档位、且已成功降到下一档 → 写回档案 + 登记健康提醒。
+        # 续写轮的临时降档在这里被排除（见方法内注释）。
+        reasoning_note = self._persist_reasoning_downgrade(
+            profile, resp, continue_round)
         # 上游拦截形态判定：清洗后的正文与原始响应两处都看——清洗可能把这类整行剥掉。
         up_block = (detect_upstream_block(formal_text)
                     or detect_upstream_block(resp.get("text") or ""))
@@ -3747,6 +3757,9 @@ class Pipeline:
             "%s\n%s" % (formal_text or "", resp.get("text") or ""))
         return {
             "ok": resp["status"] != "error",
+            # 思考档位被渠道拒绝并自动降级时的人话说明（空串 = 没发生）。
+            # UI 在状态行用「⚙ …」展示；自动模式并入步骤说明。
+            "reasoning_note": reasoning_note,
             "text": formal_text,
             # 正文开头剥出的场景头原文（多行合并；无则空串）——UI 落库时写成
             # 「【场景】」本章动态交给记忆系统（store.set_scene_note）
@@ -3798,6 +3811,57 @@ class Pipeline:
             "est_cost": round(cost, 4),
             "build": build,
         }
+
+    def _persist_reasoning_downgrade(self, profile: dict, resp: dict,
+                                     continue_round: bool) -> str:
+        """渠道不认档案选的档位时，把实际生效的档位写回档案（2026-11-22）。
+
+        返回给 UI 的一句话（空串 = 没发生降级）。
+
+        三条硬约束：
+        1. **续写轮的临时降档绝不写回** —— 那一轮的 low 是程序自己改的，
+           写回去等于偷偷改掉老板的选择；
+        2. 只有「真的降了一档并成功」才写；摘掉整组参数兜底不算（那是渠道压根
+           不吃这个字段，改档位没意义）；
+        3. 写回必须可见、可回退：模型页角标 + 健康条 + 生成状态行，且档案里有
+           「恢复原档」入口（恢复到 `downgrade.from`）。
+        """
+        if continue_round or not isinstance(resp, dict) or not resp.get("ok"):
+            return ""
+        trace = resp.get("reasoning_trace") or []
+        effective = str(resp.get("reasoning_effective") or "")
+        requested = str(resp.get("reasoning_requested") or "")
+        if not trace or not effective or effective == requested:
+            return ""
+        pid = profile.get("id")
+        if not pid:
+            return ""
+
+        want_txt = _reasoning.LEVEL_LABELS.get(requested, requested)
+        got_txt = _reasoning.LEVEL_LABELS.get(effective, effective)
+        try:
+            self.store.set_profile_reasoning(
+                pid, effective,
+                probe_patch={
+                    "family": str(resp.get("reasoning_family") or ""),
+                    "downgrade": {"from": requested, "to": effective,
+                                  "at": db.now(), "source": "auto"},
+                })
+        except Exception:
+            # 写库失败不影响这一轮的正文（已经生成完了），只是下次还会再降一次
+            return ""
+        try:
+            record_issue(
+                "reasoning_downgrade_%s" % pid,
+                "模型档案「%s」的思考档位已自动降级" % (profile.get("name") or pid),
+                "渠道不接受「%s」，已自动改成「%s」。下次生成直接用新档位，"
+                "不会再白失败一次。" % (want_txt, got_txt),
+                severity="warn",
+                hint="到「模型」页可恢复原档；也可以先点「探测思考档位」看这家实际支持哪些。")
+        except Exception:
+            pass
+        return ("思考档位「%s」不被该渠道接受，已自动降为「%s」并记入档案"
+                "（可在模型页恢复原档）" % (want_txt, got_txt))
 
     # ---------- 结构完整性备选判定（completeness.py，2026-09-11） ----------
 

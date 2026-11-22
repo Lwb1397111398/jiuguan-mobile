@@ -16,12 +16,19 @@ from typing import Callable
 
 import requests
 
+from . import reasoning as _reasoning
 from .throttle import acquire as _throttle_acquire
+from .throttle import wait_gap as _throttle_wait_gap
 
 # 输出上限自动降级地板：渠道拒绝 max_tokens（超模型最大输出）时减半重发，
 # 降到该值以下就不再带 max_tokens（走渠道默认）。设为 8192 而非更小值——
 # 渠道默认常是 2048/4096，地板过低会让降级后的实际上限反而更小，正文更容易截断。
 _MAX_TOKENS_DOWNGRADE_FLOOR = 8192
+
+# 思考档位自动降级上限（2026-11-22）：渠道明确说「这个值不合法」时按该族支持
+# 集合降一档重发。最多 3 次降档 + 1 次「摘掉整组思考参数」兜底；`next_lower()`
+# 本身保证档位 rank 严格递减（结构上不可能来回跳），这里的上限只是最后一道闸。
+_MAX_REASONING_FALLBACKS = 3
 
 # 安全审核类终止原因（2026-11-05）：平台/渠道的内容审核在**生成过程中**掐断输出时
 # 不会返回 HTTP 错误，而是在流式最后一帧给一个 finish_reason。智谱 GLM 官方文档
@@ -395,73 +402,44 @@ class LLMClient:
         except (TypeError, ValueError):
             return None
 
-    def _reasoning_parameters(self) -> dict:
-        """按常见 OpenAI 兼容渠道生成思考参数。
+    def _reasoning_plan(self, *, level: str | None = None,
+                        family: str | None = None) -> dict:
+        """本次思考参数的完整方案（族识别 + 七档渲染）。
 
-        ``max`` = **不显式指定档位**，走渠道默认（渠道默认就是它允许的最高档）。
-        这一条是 2026-09-23 实测改出来的，别再改回去。
+        能力表、就近取方向、错误分类全在 `app/core/reasoning.py`；本方法只负责
+        把档案字段喂进去，并留一个逃生口：档案带 `reasoning_engine="legacy"` 时
+        逐字走 2026-11-22 之前的旧逻辑（「最大」= 什么都不发）。
 
-        历史实现把 ``max`` 映射成标准枚举 ``high`` —— 那是没有依据的猜测，而且
-        **会稳定触发拒答**：给 GLM-5.3 这类思考模型显式抬高思考档位后，它把思考
-        预算花在「深度审查素材」上，拒答文案常见「吾有一梦…我无法执行此请求」
-        这种「先走思考协议再否决」的形态；不发则回到渠道默认，稳定出正文。
-
-        证据（`docs/酒馆破限对照排查SOP.md` §4.6：同一份酒馆原报文、同一域名、
-        同一 key、同一 UA，交叉配对）：
-          · 酒馆形态（不发 reasoning_effort）→ 出正文 **5/6**
-          · 我方形态（reasoning_effort=high）→ 出正文 **0/6**
-          · 逐项隔离：只加 ``reasoning_effort=high`` → **0/3**；
-            只加 ``stream_options`` → 2/3；去掉 ``top_p`` → 2/3（后两者与对照 2/3 无差别）
-        ``high``/``medium``/``low`` 仍显式下发，供确实要强制档位的场景；渠道不认该
-        字段时，请求层仍会自动摘除并重发一次。
+        ⚠ 历史红线（2026-09-23 实测，`docs/酒馆破限对照排查SOP.md` §4.6）：
+        同一份酒馆原报文、同一域名/key/UA 交叉配对，只加 `reasoning_effort=high`
+        → 出正文 0/3（对照 2/3）。真因是「把最高档翻译成 high」，不是「发档位」
+        本身——GLM-5.3 的 high 实测只思考 43 token（max 是 2294），且显式抬到
+        high 会让它把预算花在「深度审查素材」上，稳定拒答。
+        **所以红线是「最高档绝不许翻成 high」，而不是「永远不发」。**
+        现在「最大」按族发官方顶格（GLM/DeepSeek→max、Gemini 4 Neon→xhigh、
+        OpenAI GPT-5.2→xhigh），对 GLM-5.3 而言等于它自己的默认值，安全；
+        认不出模型族时仍然什么都不发（不猜）。
         """
-        mode = str(self.profile.get("reasoning_mode", "max") or "max").lower()
-        if mode not in {"max", "high", "medium", "low", "off"}:
-            mode = "max"
-        provider = f"{self.base_url} {self.model}".lower()
-        uses_thinking = any(name in provider for name in (
-            "deepseek", "dashscope", "aliyun", "bigmodel", "siliconflow"))
-        # 智谱 GLM-5.x 走单独分支（2026-11-05 修）：官方支持
-        # reasoning_effort=low/high/max（默认 max），但下面 uses_thinking 分支
-        # 会把 high/medium/low 一律吞成 `thinking.enabled` —— 四个档位发出完全
-        # 相同的参数，档案页的「思考强度」对智谱形同虚设，永远走最深档。
-        #
-        # ⚠ 实测（2026-11-05 二次实测，官方 glm-5.3，同一短任务 n=1/档）：
-        #   max  → 思考 2294 tok / 5057 字，正文 652 字，42.3s
-        #   high → 思考 **43 tok / 200 字**，正文 645 字，12.5s
-        # 即智谱的 high 不是「想得少一点」，而是把思考压到几乎象征性（25 倍差距）。
-        # 官方文档写 high=「增强推理」，实测与之不符，**以实测为准**。
-        # 需要长程规划（情节铺排、伏笔埋设、跨章一致）的场景用 max；
-        # 短任务（检查/改写/简单问答）才考虑 high。`max` 仍保持「什么都不传」走渠道
-        # 默认，这条红线不变（曾把 max 映射成 high → GLM-5.3 稳定拒答）。
-        zhipu = ("bigmodel" in provider) or ("glm-5" in provider)
-        if mode == "off":
-            if uses_thinking:
-                if "glm-5.3" in self.model.lower():
-                    # GLM-5.3 系列**强制思考**：官方文档明确「不再支持 disabled，
-                    # 传入 disabled 会导致 API 请求失败」（阿里云百炼同文）。
-                    # 选「关闭」时降到最低档 low，至少不 400——真关不掉。
-                    return {"thinking": {"type": "enabled"},
-                            "reasoning_effort": "low"}
-                return {"thinking": {"type": "disabled"}}
-            return {}
-        if mode == "max":
-            # 不显式指定档位：渠道默认即「它允许的最高思考级别」
-            return {"thinking": {"type": "enabled"}} if uses_thinking else {}
-        level = {"high": "high", "medium": "medium", "low": "low"}[mode]
-        if zhipu:
-            # 智谱只认 low/high/max（没有 medium）→ medium 就近取 high
-            return {"thinking": {"type": "enabled"},
-                    "reasoning_effort": "high" if level == "medium" else level}
-        if uses_thinking:
-            return {"thinking": {"type": "enabled"}}
-        return {"reasoning_effort": level}
+        want = level if level is not None else self.profile.get("reasoning_mode")
+        lv = _reasoning.normalize_level(want)
+        fam = family if family is not None else _reasoning.family_of(
+            self.base_url, self.model,
+            str(self.profile.get("reasoning_family") or ""))
+        engine = str(self.profile.get("reasoning_engine") or "v2").strip().lower()
+        if engine == "legacy":
+            return _reasoning.legacy_plan(lv, self.base_url, self.model)
+        return _reasoning.plan(lv, fam)
+
+    def _reasoning_parameters(self) -> dict:
+        """兼容旧调用：只返回可直接 `p.update(...)` 进请求体的片段。"""
+        return dict(self._reasoning_plan()["body"])
 
     def _payload(self, messages: list[dict], temperature: float | None,
                  max_tokens: int | None, stream: bool,
                  include_reasoning: bool = True,
                  tools: list[dict] | None = None,
-                 tool_choice=None) -> dict:
+                 tool_choice=None,
+                 reasoning_plan: dict | None = None) -> dict:
         p = {"model": self.model, "messages": messages, "stream": stream}
         if temperature is not None:
             p["temperature"] = temperature
@@ -483,7 +461,8 @@ class LLMClient:
             # 显式抬高档位（尤其 max→high）会让部分模型把预算花在「先审查素材」
             # 上，稳定拒答。工具模式下不发送 = 走渠道默认，两边都安全。
         elif include_reasoning:
-            p.update(self._reasoning_parameters())
+            plan = reasoning_plan if reasoning_plan is not None else self._reasoning_plan()
+            p.update(plan.get("body") or {})
         return p
 
     @staticmethod
@@ -773,7 +752,14 @@ class LLMClient:
                  _read_timeout: int | None = None,
                  tools: list[dict] | None = None,
                  tool_choice=None, tool_reply: dict | None = None,
-                 _tool_choice_override=None, _drop_tools: bool = False) -> dict:
+                 _tool_choice_override=None, _drop_tools: bool = False,
+                 _reasoning_level: str | None = None,
+                 _reasoning_family: str | None = None,
+                 _reasoning_step: int = 0,
+                 _reasoning_trace: list | None = None,
+                 _drop_effort: bool = False,
+                 _drop_thinking: bool = False,
+                 _no_fallback: bool = False) -> dict:
         """调用模型，返回正文、思考内容和用量信息。
 
         - stream=True 且给 on_chunk：逐块回调增量文本
@@ -799,10 +785,40 @@ class LLMClient:
             tool_choice = _tool_choice_override
         if not tools:
             tool_reply = None
+        # 思考参数方案（2026-11-22）：只在真会发思考参数时算。工具交稿模式由
+        # `_payload` 的 `if tools:` 分支兜住，一个字节都不发，算出来也不用。
+        # `_drop_effort` / `_drop_thinking` 是降级链路专用的「只摘一个字段」开关
+        # （渠道说 unknown parameter: reasoning_effort 时不能把 thinking 也摘掉）。
+        reasoning_plan: dict = {}
+        if _include_reasoning and not tools:
+            reasoning_plan = self._reasoning_plan(level=_reasoning_level,
+                                                  family=_reasoning_family)
+            body = dict(reasoning_plan.get("body") or {})
+            if _drop_effort:
+                body.pop("reasoning_effort", None)
+                reasoning_plan["effective"] = ""
+            if _drop_thinking:
+                body.pop("thinking", None)
+            if _drop_effort or _drop_thinking:
+                reasoning_plan["emit"] = "explicit" if body else "dropped"
+            reasoning_plan["body"] = body
+        elif not tools:
+            # 已确定不发思考参数（上一轮降级摘掉了）：保留族/档位元信息，
+            # 只为让日志和 UI 还能说清「本来想发什么、为什么没发」。
+            reasoning_plan = {
+                "family": _reasoning_family or "",
+                "requested": _reasoning_level or _reasoning.normalize_level(
+                    self.profile.get("reasoning_mode")),
+                "effective": "",
+                "emit": "dropped",
+                "body": {},
+            }
+        trace: list = list(_reasoning_trace or [])
         url = self._chat_url()
         payload = self._payload(messages, temperature, max_tokens, stream,
                                 include_reasoning=_include_reasoning,
-                                tools=tools, tool_choice=tool_choice)
+                                tools=tools, tool_choice=tool_choice,
+                                reasoning_plan=reasoning_plan or None)
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         # 工具交稿（2026-11-21）：按 index 累积 tool_calls 的 id/name/arguments。
@@ -863,7 +879,20 @@ class LLMClient:
                    "tool_error": tool_error,
                    "tool_name": next((str(s.get("name") or "")
                                       for s in tool_calls.values()
-                                      if s.get("name")), "")}
+                                      if s.get("name")), ""),
+                   # 思考档位留痕（2026-11-22）：档案里选的是什么、实际发了什么、
+                   # 降过几次、每次为什么降。没有这几项就只能靠「正文怎么突然
+                   # 变短了」猜渠道心情。pipeline 会用它写 request_logs。
+                   "reasoning_family": str(reasoning_plan.get("family") or ""),
+                   # requested 取降级链第一跳的起点 = 用户当初真正选的那一档；
+                   # 递归时 plan 里的 requested 已经是降级后的值，不能拿来当原档。
+                   "reasoning_requested": str(
+                       (trace[0].get("from") if trace else "")
+                       or reasoning_plan.get("requested") or ""),
+                   "reasoning_effective": str(reasoning_plan.get("effective") or ""),
+                   "reasoning_emit": str(reasoning_plan.get("emit") or ""),
+                   "reasoning_downgraded": bool(trace),
+                   "reasoning_trace": [dict(item) for item in trace]}
             out.update(kw)
             return out
 
@@ -906,19 +935,87 @@ class LLMClient:
                     resp.encoding = "utf-8"
                     if resp.status_code != 200:
                         body = resp.text[:2000]
-                        if (_include_reasoning and
-                                self._reasoning_unsupported(resp.status_code, body)):
-                            # 未知兼容渠道常把思考参数当成非法字段；去掉后重发一次，
-                            # 保证正文生成不被渠道能力差异阻断。
-                            # tools 必须原样带上：漏传就等于静默退回纯文本模式，
-                            # 模型不调工具 → 交稿字段永远拿不到。
-                            return self.complete(
-                                messages, temperature=temperature, max_tokens=max_tokens,
-                                stream=stream, on_chunk=on_chunk, stop_event=stop_event,
-                                retries=retries, on_thinking=on_thinking,
-                                _include_reasoning=False,
-                                tools=tools, tool_choice=tool_choice,
-                                tool_reply=tool_reply)
+                        # 探测（_no_fallback）：不许任何自动让步，把上游原话直接
+                        # 抛回去 —— 否则「这家渠道不认这个档位」会被掩盖成
+                        # 「成功地降了一档」，探测结果就失去意义。
+                        if _no_fallback:
+                            raise ApiError(
+                                f"HTTP {resp.status_code}：{body}",
+                                resp.status_code, body)
+                        scope, kind = _reasoning.classify_error(resp.status_code, body)
+                        if (_include_reasoning and not tools
+                                and kind in ("value", "field")
+                                and _reasoning_step <= _MAX_REASONING_FALLBACKS):
+                            fam = reasoning_plan.get("family") or "unknown"
+                            cur = (reasoning_plan.get("effective")
+                                   or reasoning_plan.get("requested") or "max")
+                            sent = reasoning_plan.get("body") or {}
+
+                            def _retry_reasoning(*, level=None, include=None,
+                                                 drop_effort=None, drop_thinking=None,
+                                                 step=None):
+                                """降级重发统一出口：带上已发生的痕迹，绝不丢历史。"""
+                                return self.complete(
+                                    messages, temperature=temperature,
+                                    max_tokens=max_tokens, stream=stream,
+                                    on_chunk=on_chunk, stop_event=stop_event,
+                                    retries=retries, on_thinking=on_thinking,
+                                    _read_timeout=_read_timeout,
+                                    _include_reasoning=(
+                                        _include_reasoning if include is None else include),
+                                    _drop_effort=(
+                                        _drop_effort if drop_effort is None else drop_effort),
+                                    _drop_thinking=(
+                                        _drop_thinking if drop_thinking is None else drop_thinking),
+                                    _reasoning_level=(
+                                        _reasoning_level if level is None else level),
+                                    _reasoning_family=fam,
+                                    _reasoning_step=_reasoning_step + 1,
+                                    _reasoning_trace=trace + ([step] if step else []),
+                                    tools=tools, tool_choice=tool_choice,
+                                    tool_reply=tool_reply)
+
+                            if kind == "value":
+                                # 字段认、值不认 → 沿该族支持集合严格降一档
+                                nxt = _reasoning.next_lower(cur, fam)
+                                if nxt:
+                                    return _retry_reasoning(
+                                        level=nxt,
+                                        step={"from": cur, "to": nxt,
+                                              "why": "value",
+                                              "status": resp.status_code})
+                                # 降无可降 → 摘掉整组，至少让正文能跑
+                                return _retry_reasoning(
+                                    include=False,
+                                    step={"from": cur, "to": "",
+                                          "why": "value-exhausted",
+                                          "status": resp.status_code})
+                            # kind == "field"：只摘被点名的那一个字段，另一个还留着
+                            if (scope in ("effort", "all")
+                                    and sent.get("reasoning_effort")
+                                    and not _drop_effort):
+                                return _retry_reasoning(
+                                    drop_effort=True,
+                                    step={"from": cur, "to": "",
+                                          "field": "reasoning_effort",
+                                          "why": "field",
+                                          "status": resp.status_code})
+                            if (scope in ("thinking", "all")
+                                    and sent.get("thinking")
+                                    and not _drop_thinking):
+                                return _retry_reasoning(
+                                    drop_thinking=True,
+                                    step={"from": cur, "to": "",
+                                          "field": "thinking",
+                                          "why": "field",
+                                          "status": resp.status_code})
+                            if not (_drop_effort or _drop_thinking):
+                                return _retry_reasoning(
+                                    include=False,
+                                    step={"from": cur, "to": "",
+                                          "field": "all",
+                                          "why": "field",
+                                          "status": resp.status_code})
                         if tools and self._tools_unsupported(resp.status_code, body):
                             # 渠道不认 tools / tool_choice：逐级退让——
                             # ① required → auto（多数渠道只认 auto/none 两个枚举）
@@ -952,7 +1049,14 @@ class LLMClient:
                                     max_tokens=next_mt,
                                     stream=stream, on_chunk=on_chunk, stop_event=stop_event,
                                     retries=retries, on_thinking=on_thinking,
+                                    _read_timeout=_read_timeout,
                                     _include_reasoning=_include_reasoning,
+                                    _drop_effort=_drop_effort,
+                                    _drop_thinking=_drop_thinking,
+                                    _reasoning_level=_reasoning_level,
+                                    _reasoning_family=_reasoning_family,
+                                    _reasoning_step=_reasoning_step,
+                                    _reasoning_trace=trace,
                                     tools=tools, tool_choice=tool_choice,
                                     tool_reply=tool_reply)
                         raise ApiError(f"HTTP {resp.status_code}：{body}", resp.status_code, body)
@@ -1248,6 +1352,12 @@ class LLMClient:
                                  stream=False, on_chunk=on_chunk, stop_event=stop_event,
                                  retries=0, on_thinking=on_thinking,
                                  _include_reasoning=_include_reasoning,
+                                 _drop_effort=_drop_effort,
+                                 _drop_thinking=_drop_thinking,
+                                 _reasoning_level=_reasoning_level,
+                                 _reasoning_family=_reasoning_family,
+                                 _reasoning_step=_reasoning_step,
+                                 _reasoning_trace=trace,
                                  _read_timeout=min(max(self.timeout * 3, 300), 600),
                                  tools=tools, tool_choice=tool_choice,
                                  tool_reply=tool_reply)
@@ -1257,6 +1367,99 @@ class LLMClient:
             # 报错里直接给解法，省得老板当成「自己网络断了」
             msg += "。长思考模型常思考几分钟才吐第一个字，可在模型档案里调大「超时」（建议 300~600 秒）。"
         raise ApiError(msg)
+
+    # -- 思考档位探测（2026-11-22，老板手动触发）--
+
+    def probe_reasoning(self, levels: list[str] | None = None, *,
+                        max_levels: int = 5, gap_s: float = 0.5) -> dict:
+        """逐档试一遍，返回每档是「被接受 / 被拒绝 / 未知」。
+
+        **不经过 pipeline**，因此不写 `request_logs`、不改档案（写不写由 UI 决定）。
+        单档请求：极短 prompt、非流式、max_tokens=64、不重试，并且 `_no_fallback=True`
+        —— 禁止任何自动让步，所以 400 就代表渠道真的不认这个档位，不会被
+        「自动降级成功」掩盖成通过。
+
+        遇 401/402/403/429/5xx/网络错误**立即中止整轮**并标记 `aborted`：
+        这几种不是「档位不支持」，继续试只会把额度打光还给出错误结论。
+        """
+        family = _reasoning.family_of(
+            self.base_url, self.model,
+            str(self.profile.get("reasoning_family") or ""))
+        sp = _reasoning.spec(family)
+        supported = sorted(sp.get("levels") or (),
+                           key=lambda x: _reasoning.RANK[x], reverse=True)
+        if levels is None:
+            cand = supported[:max_levels]
+        else:
+            cand = [lv for lv in levels if lv in _reasoning.RANK][:max_levels]
+
+        tested: list[dict] = []
+        ok_levels: list[str] = []
+        aborted = ""
+        for lv in cand:
+            if tested:
+                _throttle_wait_gap(gap_s)
+            item = self._probe_one(lv)
+            tested.append(item)
+            if item["ok"]:
+                ok_levels.append(lv)
+            elif item.get("fatal"):
+                aborted = item.get("error") or "渠道在探测中途拒绝服务"
+                break
+
+        off_state = ""
+        if not aborted and "off" not in cand:
+            _throttle_wait_gap(gap_s)
+            off_item = self._probe_one("off")
+            tested.append(off_item)
+            if off_item["ok"]:
+                # 接受 ≠ 真关掉：GLM-5.3 的「关闭」实际发的是 low
+                off_plan = _reasoning.plan("off", family)
+                off_state = ("ok" if off_plan.get("effective") in ("off", "none")
+                             else "forced")
+            elif off_item.get("fatal"):
+                aborted = off_item.get("error") or ""
+            else:
+                off_state = "rejected"
+
+        return {
+            "ok": not aborted,
+            "family": family,
+            "label": sp.get("label") or "",
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "tested": tested,
+            "supported": sorted(ok_levels, key=lambda x: _reasoning.RANK[x]),
+            "best": (max(ok_levels, key=lambda x: _reasoning.RANK[x])
+                     if ok_levels else ""),
+            "off": off_state,
+            "aborted": aborted,
+        }
+
+    def _probe_one(self, level: str) -> dict:
+        """单档探测（内部）：成功只看 HTTP 200，不看正文写了什么。"""
+        t0 = time.time()
+        try:
+            resp = self.complete(
+                [{"role": "user", "content": "只回复一个字：好"}],
+                max_tokens=64, stream=False, retries=0,
+                _no_fallback=True, _read_timeout=45,
+                _reasoning_level=level)
+        except ApiError as exc:
+            status = int(exc.status_code or 0)
+            fatal = status in (401, 402, 403, 429) or 500 <= status < 600 or status == 0
+            return {"level": level, "ok": False, "status": status,
+                    "ms": int((time.time() - t0) * 1000),
+                    "error": str(exc)[:120], "fatal": fatal,
+                    "kind": _reasoning.classify_error(status, str(exc))[1]}
+        except Exception as exc:  # noqa: BLE001 - 网络/中断类一律算致命，中止探测
+            return {"level": level, "ok": False, "status": 0,
+                    "ms": int((time.time() - t0) * 1000),
+                    "error": str(exc)[:120], "fatal": True, "kind": ""}
+        good = bool(resp.get("ok"))
+        return {"level": level, "ok": good, "status": 200,
+                "ms": int((time.time() - t0) * 1000),
+                "error": "" if good else str(resp.get("error") or "")[:120],
+                "fatal": False, "kind": ""}
 
     def list_models(self) -> dict:
         """拉取服务方的模型列表（OpenAI 兼容 GET /models），供档案编辑时选择模型。
