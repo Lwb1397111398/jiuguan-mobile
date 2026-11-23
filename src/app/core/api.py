@@ -1109,6 +1109,24 @@ class LLMClient:
                                 reasoning_tokens = int(details.get("reasoning_tokens") or 0)
                             except (TypeError, ValueError):
                                 reasoning_tokens = 0
+                        # 200 + 空内容 ≠ 成功（2026-11-22 老板实测）：中转网关会把
+                        # 长请求的连接提前关掉，再回一个 content 为空的空壳 JSON。
+                        # 旧逻辑照记「成功 0 字」——自动模式以为这步做完了，日志里
+                        # 还多一条 96000 的假 token（预算估算值冒充真实用量），
+                        # 老板看到的就是「上游三次成功、我们只有一次成功」。
+                        # 只认真正拿到内容（正文/思考/工具参数）；平台审核掐断
+                        # （safety_blocked）例外，它走审核处置链、不能当空响应。
+                        if (not content and not thinking and not tool_calls
+                                and not safety_blocked):
+                            empty_usage = obj.get("usage") or {}
+                            return _ret(
+                                ok=False, status="error",
+                                error="渠道返回 200 但正文为空"
+                                      "（网关提前断开连接或返回了空壳响应）",
+                                prompt_tokens=int(
+                                    empty_usage.get("prompt_tokens", 0) or 0),
+                                completion_tokens=0,
+                            )
                         return _ret(
                             ok=True, status="ok", error="",
                             prompt_tokens=int(usage.get("prompt_tokens", 0)),
@@ -1302,7 +1320,10 @@ class LLMClient:
                         break  # 无任何内容：交给循环外统一处理（重试/raise）
                     # 请求成功但一个字都没解析出来：多半是该接口不支持/未开启流式，
                     # 或服务方返回了我们没适配的格式。跳出循环去降级非流式（不占网络重试次数）。
-                    if not text_parts and not saw_data:
+                    # 2026-11-22 扩判据：只有 [DONE]/finish/usage 帧、没有正文也走降级
+                    # ——旧判据只看 saw_data，「收到一个 [DONE] 但零内容」会被当成成功
+                    # 返回空文本（老板实测 19:47:37 那条：0 字却记成功、还带 96000 假 token）。
+                    if (not text_parts and not thinking_parts and not tool_calls):
                         break
                     return _ret(
                         ok=True, status="ok", error="",
@@ -1343,7 +1364,7 @@ class LLMClient:
         # 降级时读超时放宽（档案超时 ×3，至少 300 秒）：非流式必须等整个生成完成，
         # 沿用 120 秒默认值的话长思考模型必死（2026-10-23 实测：降级请求
         # 100% 死于同款读超时，等于每次掐线多烧一次配额）。
-        if (stream and not text_parts and not thinking_parts
+        if (stream and not text_parts and not thinking_parts and not tool_calls
                 and not zero_byte_network_failure
                 and not safety_blocked
                 and not self._aborted
@@ -1366,6 +1387,13 @@ class LLMClient:
             # 读超时九成是思考模型等首字节超档案超时（等头阶段无心跳无重试放大），
             # 报错里直接给解法，省得老板当成「自己网络断了」
             msg += "。长思考模型常思考几分钟才吐第一个字，可在模型档案里调大「超时」（建议 300~600 秒）。"
+        elif "IncompleteRead" in msg or "ChunkedEncodingError" in msg:
+            # 2026-11-22 老板实测（特种兵闯关 日记 38/41）：上游后台显示该请求
+            # 「成功、有输出 token」，我们这边却是 IncompleteRead(0 bytes)——
+            # 网关把客户端的连接提前关了，模型照样跑完并计费。文案必须说清，
+            # 否则老板只会以为「上游没生成」，加码破限/换档位全是白折腾。
+            msg += ("。渠道网关在生成途中关闭了连接：上游可能已把内容生成完、"
+                    "只是没送达本机（该次输出不会计入结果）；可直接重试或换渠道。")
         raise ApiError(msg)
 
     # -- 思考档位探测（2026-11-22，老板手动触发）--

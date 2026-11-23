@@ -206,7 +206,8 @@ class MemoryService:
         return "\n\n".join(b["content"] for b in accepted)
 
     def extract_diff(self, chapter_id: int, on_chunk=None, allow_empty: bool = False,
-                     prev_state_override: dict | None = None) -> dict:
+                     prev_state_override: dict | None = None,
+                     stop_event=None) -> dict:
         """调用记忆角色提取差异，解析失败自动重试（把错误反馈给模型）。
 
         prev_state 在开始提取时冻结一次，整轮重试复用同一份——避免等待用户
@@ -215,6 +216,9 @@ class MemoryService:
         否则本章变化会在旧归档结果之上叠加两次）。
         allow_empty：True 时"本章无任何变化"也返回 ok 的空 diff（自动归档/流式
         手动归档用），不触发重试。
+        stop_event（2026-11-23）：自动模式/批量重归档传入本引擎的停止事件——
+        此前归档调用不带它，用户点「停止」后这一章的提取照跑完、还会 continue
+        下一章，每章白烧一次 AI 调用（「停止不能全部停止」的盲区之一）。
         返回 {ok, diff, text, error, log_id}；diff 为统一结构（见 _normalize_diff）。
         """
         ch = self.store.get_chapter(chapter_id)
@@ -239,7 +243,14 @@ class MemoryService:
             # 「归档特别钝、经常失败」；流式只要数据持续到达就不会撞读超时（手动
             # 归档弹窗一直走 StreamWorker 流式，从不撞墙）。流式不改变结果文本，
             # 自动归档/批量重归档不传 on_chunk 时增量直接丢弃，零副作用。
-            r = self.pipeline.run("memory", context, task, stream=True, on_chunk=on_chunk)
+            r = self.pipeline.run("memory", context, task, stream=True, on_chunk=on_chunk,
+                                  stop_event=stop_event)
+            if r.get("status") == "stopped":
+                # 用户停止导致的中断（api 对 stopped 返回 ok=True）：归一成失败 +
+                # stopped 标记（2026-11-23 随 stop_event 参数接入）。不归一的话空
+                # 文本会掉进解析重试循环，白转 3 圈还报成「连续解析失败」。
+                return {"ok": False, "stopped": True,
+                        "error": r.get("error") or "已停止"}
             if not r["ok"]:
                 return r
             diff, err = self.parse_extract_result(r["text"], prev_state, allow_empty=allow_empty)
@@ -822,7 +833,8 @@ class MemoryService:
         except Exception:
             pass  # 覆盖检查是锦上添花，任何异常不阻塞归档
 
-    def archive_auto(self, chapter_id: int, re_archive: bool | None = None) -> dict:
+    def archive_auto(self, chapter_id: int, re_archive: bool | None = None,
+                     stop_event=None) -> dict:
         """完全自动归档：提取差异 → 全接受 → 写新快照，无任何确认（auto_archive 开关用）。
 
         全流程设计为在 worker 线程调用。无变化章（allow_empty）也归档，只写摘要/事件。
@@ -835,7 +847,8 @@ class MemoryService:
         if re_archive is None:
             re_archive = self.store.has_memory_snapshot(chapter_id)
         base = self.store.memory_state_before_chapter(chapter_id) if re_archive else None
-        r = self.extract_diff(chapter_id, allow_empty=True, prev_state_override=base)
+        r = self.extract_diff(chapter_id, allow_empty=True, prev_state_override=base,
+                              stop_event=stop_event)
         if not r["ok"]:
             ch = self.store.get_chapter(chapter_id) or {}
             record_issue("auto_archive",

@@ -788,6 +788,58 @@ def classify_channel_failure(result: dict) -> tuple:
     return "", ""
 
 
+# 长期额度耗尽判据（2026-11-23 老板实测 Gemini「usage limit, resets in 18 hours」）：
+# 这类错误 HTTP 状态码常是 429，被 classify_channel_failure 归成普通「频率限制」→
+# 自动模式按 3 轮 9 次节拍重试约 20 分钟才暂停——可额度要 18 小时才重置，9 次全是
+# 白烧。判据只认两种形态（缺一不算，rpm 分钟级限流照旧走重试）：
+# ①错误文本里有小时级重置提示（resets in 18 hours / 约 5 小时后恢复等）；
+# ②文本明确是「用量/额度上限」（usage limit / daily limit / quota exceeded 等）。
+_HOURS_RESET_RE = re.compile(
+    r"(?:reset|恢复|解锁|重?新?开始)[^。\n]{0,24}?(?:\d+(?:[:：]\d+)?\s*(?:个?\s*小时|"
+    r"hours?|hrs?|h\b)|今天|明日|明天|当晚|当日)", re.IGNORECASE)
+_QUOTA_LIMIT_RE = re.compile(
+    r"usage\s+limit|limit\s+for\s+this\s+model|"
+    r"quota\b[^.\n]{0,12}(?:exceeded|reached|used\s+up)|"
+    r"exceeded\s+(?:your\s+)?(?:current\s+)?quota|"
+    r"reached\s+(?:your|the)\s+(?:usage|api|rate)?\s*limit|"
+    r"daily\s+(?:limit|quota)|out\s+of\s+budget|"
+    r"insufficient\s+(?:balance|credit|funds|quota)|"
+    r"额度(?:已?用尽|耗尽|不足|上限)|今日.{0,6}(?:额度|次数)(?:已?用尽|耗尽|上限)|"
+    r"超出.{0,6}(?:限额|额度)|余额不足|欠费|请充值", re.IGNORECASE)
+
+
+def extract_reset_hint(err: str) -> str:
+    """从渠道错误文本提取人话重置时间（「18 hours」/「今天」/「小时后恢复」），
+    供暂停文案直接引用渠道原话，不自己编造数字；提不到返回空串。"""
+    m = _HOURS_RESET_RE.search(err or "")
+    return m.group(0).strip() if m else ""
+
+
+def is_long_quota(result: dict) -> bool:
+    """失败结果是否为「长期额度耗尽」——重试救不回来，必须停止烧重试。
+
+    与 classify_channel_failure 的分工：那边管「换哪个渠道值得试」（quota 类
+    含分钟级限流，换/重试都可能有效）；这边管「自动模式/批量改写要不要停止
+    9 次重试」——只看错误**文本**（不依赖 status_code：批量改写等包装层会丢
+    状态码只留文案），Gemini/OpenAI/Azure 三家措辞 + 中文「额度用尽/余额不足」
+    都认。分钟级 rpm 限流（「请求过于频繁」「too many requests」「rate limit」）
+    不在此列照常重试——那种等几十秒就能恢复；除非文本里同时给出小时级重置
+    提示（「resets in 18 hours」）才算长期。
+    """
+    if not isinstance(result, dict) or result.get("ok"):
+        return False
+    err = str(result.get("error") or "")
+    if not err.strip():
+        return False
+    low = err.lower()
+    if _HOURS_RESET_RE.search(err):
+        return True
+    if ("too many requests" in low or "rate limit" in low or "rate_limit" in low
+            or "过于频繁" in err or "频率限制" in err):
+        return False   # 纯 rpm 限流：可重试
+    return bool(_QUOTA_LIMIT_RE.search(err))
+
+
 def apply_upstream_guard(build: dict, prefix: str) -> dict | None:
     """给 build["messages"] 中最后一条 user 消息开头加一行前缀，返回新 build。
 
@@ -3369,7 +3421,7 @@ class Pipeline:
                         task_instruction=task_instruction,
                         continue_round=continue_round)
                 except Exception as e:      # 备用渠道组装/调用异常：当渠道故障处理，继续下一个
-                    result = self._error_result(role, t0, build, e)
+                    result = self._error_result(role, t0, build, e, prof)
                 used = prof
                 kind, why = classify_channel_failure(result)
                 if not kind or idx + 1 >= len(chain):
@@ -3557,7 +3609,7 @@ class Pipeline:
                                           task_instruction=task_instruction,
                                           continue_round=continue_round)
         except Exception as e:
-            return self._error_result("ai_task", t0, build, e)
+            return self._error_result("ai_task", t0, build, e, profile)
 
     def _complete_and_log(self, build: dict, profile: dict, role: str,
                           temperature: float | None,
@@ -3713,7 +3765,14 @@ class Pipeline:
         # 不影响 found 判定——完整性只认末尾标志。JSON 类角色不清理（防伤 JSON 内容）。
         if role in TEXT_OUTPUT_ROLES or role in ("prose", "prose_rewrite"):
             formal_text, _marks_removed = strip_inline_end_marks(formal_text)
-        out_tokens = resp["completion_tokens"] or build["est_output_tokens"]
+        out_tokens = resp["completion_tokens"]
+        if (not out_tokens and resp.get("status") == "ok"
+                and (resp.get("text") or resp.get("thinking"))):
+            # 渠道没给 usage 但确有产出 → 按预算估算兜底（预览/费用审计用）。
+            # **空结果绝不走这条**（2026-11-22 老板实测）：失败/空响应时
+            # est_output_tokens 是「输出预算上限」（大纲类 96000），顶替成实际
+            # 用量会凭空造出一条 96000 token 的假账，看着像上游真跑了这么多。
+            out_tokens = build["est_output_tokens"]
         # input 记账用真实值：渠道返回 usage（非流式常规、流式开了 include_usage）
         # 时以它为准，估算值只作兜底——此前恒用估算，成本审计失真（2026-09-08）。
         in_tokens = resp.get("prompt_tokens") or build["est_input_tokens"]
@@ -3993,16 +4052,21 @@ class Pipeline:
             + sum(r.get("prompt_tokens") or 0 for r in cont_resps)
         return rounds
 
-    def _error_result(self, role: str, t0: float, build: dict | None, e: Exception) -> dict:
+    def _error_result(self, role: str, t0: float, build: dict | None, e: Exception,
+                      profile: dict | None = None) -> dict:
         """异常归一：任何错误返回 error dict（不抛异常），记错误日志。
 
         status_code：ApiError 携带的 HTTP 状态码（无则 None）——渠道故障判定
         （classify_channel_failure，2026-09-18）靠它区分「换渠道能救」与「换也没用」。
+
+        profile（2026-11-22）：失败日志也记上模型名。此前恒为空串，老板看日志
+        只能看到「失败」两字，根本不知道这一枪打的是 neon 还是 argon——而这次
+        排查（上游成功、我们 IncompleteRead）恰恰只能靠时间戳去反推是谁。
         """
         msg = str(e) if isinstance(e, ApiError) else f"{type(e).__name__}: {e}"
         status_code = getattr(e, "status_code", None) if isinstance(e, ApiError) else None
         est_in = 0
-        model_name = ""
+        model_name = str((profile or {}).get("model") or "")
         if build is not None:
             est_in = build["est_input_tokens"]
         # 记日志失败（磁盘满/DB 锁）不允许破坏"不抛异常"契约

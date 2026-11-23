@@ -168,6 +168,10 @@ class AutoPilot:
         self._tick()
 
     def pause(self):
+        # 2026-11-23 对齐桌面：_stop_event 必须真正置位。此前它只在 start() 里
+        # clear、从不 set，是个死变量——归档步骤（run_bg 起的 MemoryService 自建
+        # Pipeline，不在 self._task 里）点暂停/停止后 AI 调用照跑，白烧 token。
+        self._stop_event.set()
         if self._task:
             self._task.stop()
         self._cancel_retry_timer()   # 取消待执行的重试（继续后由 _tick 立即接手）
@@ -177,6 +181,7 @@ class AutoPilot:
     def resume(self):
         if not self._running:
             return
+        self._stop_event.clear()
         self._paused = False
         self._set_state("running")
         self._tick()
@@ -184,6 +189,7 @@ class AutoPilot:
     def stop(self):
         self._running = False
         self._paused = False
+        self._stop_event.set()   # 同上：让归档/自建 Pipeline 的流式调用也能被打断
         if self._task:
             self._task.stop()
         self._cancel_retry_timer()
@@ -394,6 +400,15 @@ class AutoPilot:
             self._last_fail_blocked = (bool(result.get("upstream_blocked"))
                                        or bool(detect_upstream_block(text)))
             if not result.get("ok"):
+                # 长期额度耗尽（Gemini「resets in 18 hours」这类）：手机本就立即
+                # 暂停，这里换成说人话的原因 + 补救方向（对齐桌面 2026-11-23）。
+                from app.core.pipeline import is_long_quota, extract_reset_hint
+                if is_long_quota(result):
+                    hint = extract_reset_hint(result.get("error") or "")
+                    when = f"（渠道提示：{hint[:40]} 后恢复）" if hint else ""
+                    self._fail(step, f"模型额度已用尽{when}：重试救不回来。"
+                                     "可换到其他渠道/模型档案，或等额度重置后点「继续」")
+                    return
                 self._fail(step, result.get("error", "生成失败"))
                 return
             if result.get("status") == "stopped" or (
@@ -925,10 +940,24 @@ class AutoPilot:
 
         def job():
             mem = MemoryService(store)
-            return mem.archive_auto(cid)
+            # 传 stop_event：暂停/停止能掐断归档的流式调用（对齐桌面 2026-11-23）
+            return mem.archive_auto(cid, stop_event=self._stop_event)
 
         def done(r):
+            # 停机后的迟到回调一律不改界面状态（对齐 on_done 的同款守卫）
+            if not self._running:
+                return
             if isinstance(r, dict) and not r.get("ok"):
+                if r.get("stopped") or self._paused:
+                    self._set_state("paused", "已暂停")
+                    return
+                from app.core.pipeline import is_long_quota, extract_reset_hint
+                if is_long_quota(r):
+                    hint = extract_reset_hint(r.get("error") or "")
+                    when = f"（渠道提示：{hint[:40]} 后恢复）" if hint else ""
+                    self._fail(step, f"模型额度已用尽{when}：重试救不回来。"
+                                     "可换到其他渠道/模型档案，或等额度重置后点「继续」")
+                    return
                 self._fail(step, f"归档失败：{r.get('error', '')}")
                 return
             self._tick()
