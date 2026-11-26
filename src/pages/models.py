@@ -927,7 +927,7 @@ class ModelsPage:
                            T.success() if jb_on else T.muted()),
                 ], spacing=T.GAP_S, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ft.Text(f"共 {jb_count} 套破甲。按角色注入：创作系全套，"
-                        "检查/文风审校只给引用许可，记忆提取不注入。",
+                        "检查/文风审校只给引用许可，记忆提取带破甲（不含预填充）。",
                         size=11, color=T.muted()),
                 T.tonal("打开破甲库管理", icon=ft.Icons.SHIELD,
                         on_click=self._open_jailbreaks, expand=True),

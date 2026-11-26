@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Iterable
 
 
@@ -84,6 +85,38 @@ def rewrite_locked_reason(block: dict | None) -> str:
     return ""
 
 
+def chapter_split_block_reason(chapter: dict | None) -> str:
+    """章节能否按序号点拆章；返回空串表示可拆。
+
+    拆章只允许「还没往下游走」的章：已锁定/已细化/已有细纲块/正文（含草稿）/
+    分批工作区/记忆快照的章一律拒绝。原因由桌面卡片、store 事务与手机端共用，
+    避免 UI 允许点、落库时才炸。
+    """
+    if not chapter:
+        return "章节不存在"
+    if chapter.get("deleted"):
+        return "章节已在回收站，不能拆章。"
+    if chapter.get("outline_locked"):
+        return "本章大纲已锁定，不能拆章。"
+    if chapter.get("outline_refined"):
+        return "本章大纲已细化，不能拆章（拆出的新章没有对应细纲，无法自动分配）。"
+    status = str(chapter.get("status") or "未规划")
+    if status not in ("未规划", "有大纲"):
+        return f"本章状态为「{status}」，已进入细纲/写作/归档阶段，不能拆章。"
+    if int(chapter.get("block_count") or 0):
+        return f"本章已有 {int(chapter.get('block_count') or 0)} 个细纲块，不能拆章。"
+    text_count = chapter.get("text_count")
+    if text_count is None:
+        text_count = chapter.get("done_count") or 0
+    if int(text_count or 0):
+        return "本章已有正文内容（含草稿），不能拆章。"
+    if int(chapter.get("batch_count") or 0):
+        return "本章还有分批正文/改写草稿，不能拆章；请先清理分批工作区。"
+    if int(chapter.get("mem_count") or 0) or chapter.get("mem_version") is not None:
+        return "本章已有记忆快照（已归档），不能拆章。"
+    return ""
+
+
 def volume_title_or_default(title: str | None) -> str:
     """分卷标题兜底：空白一律「未命名分卷」（两端同一口径）。"""
     return (title or "").strip() or "未命名分卷"
@@ -120,3 +153,88 @@ def parse_volume_split(text: str, expected: int | None = None):
     if expected is not None and len(chapters) != expected:
         return None, f"要求 {expected} 章，实际 {len(chapters)} 章，已拒绝写入"
     return chapters, ""
+
+
+# ---------------- 书名（book_title）与总纲版次（2026-11-25） ----------------
+# 这两条是双端共用的纯文本判断：桌面总纲页、手机总纲页、导出/备份/首页
+# 都调这里，禁止各自再写一份「去书名号 / 第几版」的逻辑。
+
+BOOK_TITLE_MAX = 40
+
+# 成对书名号：只剥最外层，且必须成对
+_TITLE_WRAPS = (("《", "》"), ("「", "」"), ("『", "』"),
+                ("“", "”"), ("‘", "’"), ('"', '"'), ("'", "'"))
+
+# 占位名：AI 把「方案标题」这类格式位原样写出来时，不能当书名用
+_TITLE_PLACEHOLDERS = {
+    "总纲", "方案", "方案标题", "候选", "候选方案", "标题", "书名",
+    "未命名", "未命名作品", "无", "新书", "作品", "小说",
+}
+_TITLE_PLACEHOLDER_RE = re.compile(r"^方案\s*[0-9一二三四五六七八九十百千]*$")
+# 结尾「第N版 / （第N版）」：版次只进版本历史，不拼进书名
+_TITLE_VERSION_SUFFIX_RE = re.compile(
+    r"[\s·\-—]*[（(]?\s*第\s*[0-9〇一二三四五六七八九十百千]+\s*版\s*[）)]?\s*$")
+# 开头「方案一：」「书名：」这类格式前缀
+_TITLE_PREFIX_RE = re.compile(r"^(?:方案\s*[0-9一二三四五六七八九十百千]*|书名)\s*[：:]\s*")
+_TITLE_TAIL_PUNCT = "。！？；，、：·…—~～ \t\r\n"
+
+
+def normalize_book_title(text: str | None) -> str:
+    """书名归一：去装饰/书名号/版次后缀/占位名，截 40 字；实在没有就返回空串。
+
+    调用方约定：空串 = 「这个名字不能用」，应回落到当前书名 / 项目名，
+    而不是把空串或占位名写进 `meta.book_title`。
+    """
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    # Markdown 装饰与零宽字符
+    s = s.replace("**", "").replace("`", "").replace("\u200b", "").strip()
+    # 整行取自标题/列表（如「# 方案一：X」「- 书名：X」）：先摘掉行首标记，
+    # 否则「# 」会挡在「方案一：」前面，前缀规则匹配不到就会被当成书名。
+    s = re.sub(r"^[#>*\uFF0A\-\s]+", "", s).strip()
+    # 先去掉结尾版次（「风起边城（第三版）」→「风起边城」）
+    prev = None
+    while s and s != prev:
+        prev = s
+        s = _TITLE_VERSION_SUFFIX_RE.sub("", s).strip()
+    # 去开头「方案一：」「书名：」
+    s = _TITLE_PREFIX_RE.sub("", s).strip()
+    # 去成对外层书名号（可能套了两层）
+    changed = True
+    while changed and s:
+        changed = False
+        for left, right in _TITLE_WRAPS:
+            if len(s) >= 2 and s.startswith(left) and s.endswith(right):
+                s = s[len(left):-len(right)].strip()
+                changed = True
+                break
+    # 去结尾标点（书名里不该带句号/逗号）
+    s = s.rstrip(_TITLE_TAIL_PUNCT).strip()
+    if not s:
+        return ""
+    if s in _TITLE_PLACEHOLDERS or _TITLE_PLACEHOLDER_RE.match(s):
+        return ""
+    return s[:BOOK_TITLE_MAX]
+
+
+def synopsis_version_label(n: int) -> str:
+    """总纲版次的中文标签：1→第一版，12→第十二版，>99 回落「第N版」。
+
+    版次只用于页头徽标 / 版本历史 / 保存提示，**不拼进书名**。
+    """
+    try:
+        num = int(n)
+    except (TypeError, ValueError):
+        return "第?版"
+    if num <= 0 or num > 99:
+        return f"第{num}版"
+    digits = "零一二三四五六七八九"
+    if num < 10:
+        return f"第{digits[num]}版"
+    if num == 10:
+        return "第十版"
+    tens, ones = divmod(num, 10)
+    head = "十" if tens == 1 else digits[tens] + "十"
+    return f"第{head}{digits[ones] if ones else ''}版"
+

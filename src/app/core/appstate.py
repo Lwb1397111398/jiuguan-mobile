@@ -110,6 +110,32 @@ class AppState:
             if os.path.normcase(i.get("path", "")) != os.path.normcase(path)]
         self.save_config()
 
+    def update_recent_title(self, path: str, title: str):
+        """只改某条记录的显示名（书名变了就地刷新，不动 last_open、不重排）。
+
+        空标题不覆盖：宁可留着旧名，也不要把卡片刷成空白。
+        """
+        self.update_recent_titles({path: title})
+
+    def update_recent_titles(self, titles: dict):
+        """批量校正显示名：`{项目路径: 书名}`。
+
+        首页自愈与「改书名」共用这一条通道——同一进程里只 `save_config()` 一次，
+        避免几十个项目逐个落盘。空标题一律跳过。
+        """
+        clean = {os.path.normcase(p): (t or "").strip()
+                 for p, t in (titles or {}).items() if p and (t or "").strip()}
+        if not clean:
+            return
+        changed = False
+        for item in self.config.get("recent_projects", []):
+            want = clean.get(os.path.normcase(item.get("path", "")))
+            if want and item.get("title") != want:
+                item["title"] = want
+                changed = True
+        if changed:
+            self.save_config()
+
     # ---------- 项目 ----------
 
     def create_project(self, folder: str, title: str = "") -> ProjectStore:

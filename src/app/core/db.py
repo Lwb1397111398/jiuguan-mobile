@@ -523,6 +523,98 @@ CREATE TABLE IF NOT EXISTS presets (
   is_builtin INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+
+-- ---------------------------------------------------------------------
+-- 点子库（总纲点子工作台，跨项目共享）：点子卡 / 评审批次 / 每官条目
+-- 放全局库的理由：需求是「跨书查重 + 跨书累计使用次数」，放项目库必然漏。
+-- 关联项目用 meta.project_uuid（写过永不重算，文件夹改名不影响）。
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS idea_cards (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sig_core   TEXT NOT NULL DEFAULT '',   -- 机制族签名（路线|机制动词|作用对象|代价），不含装置名 → 跨书可比
+  sig_exact  TEXT NOT NULL DEFAULT '',   -- 精确签名（归一后的机制全文）
+  sig_text   TEXT NOT NULL DEFAULT '',   -- 供人看的签名原文（机制前 120 字）
+  title      TEXT NOT NULL DEFAULT '',
+  one_line   TEXT NOT NULL DEFAULT '',
+  lane       TEXT NOT NULL DEFAULT '',
+  scope      TEXT NOT NULL DEFAULT '',
+  device     TEXT NOT NULL DEFAULT '',
+  card_json  TEXT NOT NULL DEFAULT '{}', -- 完整卡片（字段演进不改表）
+  kind       TEXT NOT NULL DEFAULT 'idea',   -- idea / not_idea（不算点子，不参与查重）
+  dedup      INTEGER NOT NULL DEFAULT 1,     -- 0 = 不参与查重
+  use_count  INTEGER NOT NULL DEFAULT 0,
+  use_log    TEXT NOT NULL DEFAULT '[]',     -- 使用记录（最多留 50 条）
+  last_used_at TEXT NOT NULL DEFAULT '',
+  source     TEXT NOT NULL DEFAULT 'officer',-- officer / manual
+  source_project_uuid  TEXT NOT NULL DEFAULT '',
+  source_project_title TEXT NOT NULL DEFAULT '',
+  officer_name TEXT NOT NULL DEFAULT '',
+  note       TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_idea_cards_core  ON idea_cards(sig_core);
+CREATE INDEX IF NOT EXISTS idx_idea_cards_exact ON idea_cards(sig_exact);
+CREATE INDEX IF NOT EXISTS idx_idea_cards_lane  ON idea_cards(lane, updated_at);
+
+CREATE TABLE IF NOT EXISTS idea_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_uuid  TEXT NOT NULL DEFAULT '',
+  project_title TEXT NOT NULL DEFAULT '',
+  base_title    TEXT NOT NULL DEFAULT '',
+  base_version  INTEGER NOT NULL DEFAULT 0,     -- 0 = 手写/粘贴/首次
+  base_source   TEXT NOT NULL DEFAULT 'current',-- current / ai / paste / project
+  base_profile_id INTEGER NOT NULL DEFAULT 0,   -- 底稿是 AI 生成时用的档案（查同族自评）
+  base_content  TEXT NOT NULL,                  -- 底稿快照（红线：绝不丢）
+  base_digest   TEXT NOT NULL DEFAULT '',       -- 段落归一指纹（查"老板中途改过没有"）
+  goal          TEXT NOT NULL DEFAULT '',
+  extra_json    TEXT NOT NULL DEFAULT '{}',     -- 汇总结果/当前波数/聚焦卷号（2026-11-25）
+  status        TEXT NOT NULL DEFAULT 'proposed',-- proposed / absorbed / abandoned
+  calls         INTEGER NOT NULL DEFAULT 0,
+  in_tokens     INTEGER NOT NULL DEFAULT 0,
+  out_tokens    INTEGER NOT NULL DEFAULT 0,
+  cost_json     TEXT NOT NULL DEFAULT '{}',     -- {"元":0.42,"$":0.03}：不同档案币种不混算
+  rewrite_content TEXT NOT NULL DEFAULT '',
+  rewrite_note    TEXT NOT NULL DEFAULT '',
+  applied_mode    TEXT NOT NULL DEFAULT '',     -- in_place / first
+  applied_version INTEGER NOT NULL DEFAULT 0,
+  rollback_version INTEGER NOT NULL DEFAULT 0,
+  rolled_back     INTEGER NOT NULL DEFAULT 0,
+  parent_batch_id INTEGER NOT NULL DEFAULT 0,   -- 多轮评审
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_idea_batches_proj ON idea_batches(project_uuid, created_at);
+
+CREATE TABLE IF NOT EXISTS idea_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL,
+  officer_id   TEXT NOT NULL DEFAULT '',
+  officer_name TEXT NOT NULL DEFAULT '',
+  profile_id   INTEGER NOT NULL DEFAULT 0,      -- 本次实际用的档案（可能来自备用）
+  profile_name TEXT NOT NULL DEFAULT '',
+  profile_model TEXT NOT NULL DEFAULT '',
+  family       TEXT NOT NULL DEFAULT '',        -- 模型族（reasoning.family_of）
+  fed_chars    INTEGER NOT NULL DEFAULT 0,      -- 本官实际看到的底稿字数
+  fed_mode     TEXT NOT NULL DEFAULT '',        -- full / digest
+  card_json    TEXT NOT NULL DEFAULT '{}',
+  raw_text     TEXT NOT NULL DEFAULT '',        -- 解析失败原文，绝不丢
+  fail_kind    TEXT NOT NULL DEFAULT '',        -- '' / refusal / not_json / truncated / channel
+  fail_note    TEXT NOT NULL DEFAULT '',
+  sig_core TEXT NOT NULL DEFAULT '', sig_exact TEXT NOT NULL DEFAULT '',
+  sig_text TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT '',
+  title    TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '',
+  change_summary TEXT NOT NULL DEFAULT '',
+  issues_json  TEXT NOT NULL DEFAULT '[]',
+  history_json TEXT NOT NULL DEFAULT '[]',      -- 固化证据，不每次重算
+  merged_from  TEXT NOT NULL DEFAULT '[]',
+  selectable INTEGER NOT NULL DEFAULT 1,
+  selected   INTEGER NOT NULL DEFAULT 0,
+  applied    INTEGER NOT NULL DEFAULT 0,
+  global_card_id INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_idea_items_batch ON idea_items(batch_id, officer_id);
 """
 
 
@@ -541,7 +633,16 @@ def connect_global(path: str) -> sqlite3.Connection:
     _ensure_global_card_stages(conn)
     _ensure_global_card_pinned(conn)
     _ensure_global_route_locked(conn)
+    _ensure_global_idea_extra(conn)
     return conn
+
+
+def _ensure_global_idea_extra(conn: sqlite3.Connection) -> None:
+    """旧全局库补 idea_batches.extra_json（汇总结果/波数/聚焦卷号，2026-11-25）。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(idea_batches)")}
+    if "extra_json" not in columns:
+        conn.execute("ALTER TABLE idea_batches ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
+        conn.commit()
 
 
 def _ensure_global_route_locked(conn: sqlite3.Connection) -> None:

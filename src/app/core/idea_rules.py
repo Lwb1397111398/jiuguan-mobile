@@ -1,0 +1,2899 @@
+# -*- coding: utf-8 -*-
+"""点子工作台 · 纯逻辑层（2026-11-24；2026-11-26 改成「先找坑、再填坑」）。
+
+定位：总纲「评审会」模式里所有**不含界面、不落库、不发网络**的判断都放这里，
+桌面 `app/ui/idea_*` 与（将来的）手机页只负责展示与收集。与 `dual_rules.py`
+同级约束：**不 import Qt / Flet**（可以 import 同层的纯逻辑模块）。
+
+链路（2026-11-26 起）：底稿总纲
+→ **找坑**：先诊断「哪里只有结论（薄）、哪里站不住（理）、哪里太顺（平）」，
+  由老板勾选（最多 6 个）——这一步解决「模型一上来就加人物加规则」
+→ 各路模型只对着被勾选的坑各提填法（带坑号/方向/效果/自报类型）
+→ 汇总官按坑收口、复核「是不是在另起一条线」（三问 + X 行）
+→ 老板勾选 → 总纲模型按坑增量重写 → **逐坑验收**（段落变长/关键词/3 步递进）
+→ 就地落库。
+
+四条不能破的红线（写在这里是为了让后续改这个模块的人先看到）：
+1. **底稿绝不丢内容**：解析/合并只做「按段落增量替换」，任何拿不准的形态一律拒绝，
+   宁可让老板重试，也不把总纲写残（`compose_rewrite` + `check_base_intact`）。
+2. **点子要具体到能用，但不替作者写正文**：场景、手段、道具这一层都算点子
+   （2026-11-25 老板拍板）；只有「第几章/对白/分镜」这类章节级安排降为提醒
+   （warn，不作废卡片）。点子 = 把一个坑填成具体可写的内容。
+3. **不生成客观新颖分**：历史查重只产出「签名相同 / 文字相似 X% / 用过 N 次」
+   这类**相对陈述**，全库没有 novelty 分、没有百分制（模型无法客观判定新颖度）。
+4. **坑只能挂在底稿原句上**：找坑出的每个坑都带一句底稿原文，程序逐字核对；
+   对不上打黄标但不删（作者可以自己改）。这是「不许另起一条线」的第一道限制。
+
+依赖策略：`Pipeline` / `iter_review` / `reasoning` / `task_templates` 全部**函数内
+延迟导入**——`iter_review` 顶层就 `from .pipeline import Pipeline`，顶层互相导入会成环。
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+from functools import lru_cache
+
+# 默认上下文口径（与 assembler / api 保持一致，测试会断言两边相等）
+DEFAULT_TOKEN_RATIO = 0.75
+DEFAULT_RESERVE_RATIO = 0.75
+DEFAULT_CONTEXT_LENGTH = 1_000_000
+
+# =====================================================================
+# 受控词表
+# =====================================================================
+
+# 路线：点子「管哪一类事」。多官分配路线是防趋同的主要手段。
+LANES = ("机制", "结构", "人物关系", "结局走向", "世界规则", "节奏")
+
+# 与底稿的关系：强化（在同一段里加强）/ 替换（换掉那段的做法）/ 新增（在那段里加内容）
+# 「新增」**不是加卷**——加卷会打穿分卷表同步，工作台明确不做（见 docs 模块总览）。
+RELATIONS = ("强化", "替换", "新增")
+
+# 点子粒度（2026-11-25）：总纲=改设定/结构；情节=加事件线/反转；素材=具体场景/手段/道具。
+# 认不出或没写 → 总纲（不因一个词废掉整张卡）。
+LEVELS = ("总纲", "情节", "素材")
+
+# ---- 坑（2026-11-26「找坑 → 填坑」）-------------------------------------
+# 三道诊断出来的坑类型 + 作者手写的「你指定」。只认这四个字（认不出按薄处处理，
+# 宁可多挖一处，也不因一个标签把整条坑丢掉）。
+PIT_KINDS = ("薄", "理", "平", "你指定")
+_PIT_KIND_ALIASES = {
+    "薄": "薄", "薄处": "薄", "薄点": "薄", "薄的地方": "薄", "单薄": "薄",
+    "缺": "薄", "空": "薄", "概括": "薄",
+    "理": "理", "不合理": "理", "逻辑": "理", "站不住": "理", "漏洞": "理", "矛盾": "理",
+    "平": "平", "平庸": "平", "俗": "平", "平顺": "平", "太顺": "平", "俗套": "平",
+    "你指定": "你指定", "指定": "你指定", "作者指定": "你指定", "自定义": "你指定",
+}
+MAX_PITS = 8              # 一波最多 8 个坑（再多预算就散了）
+MAX_CHECKED_PITS = 6      # 一次最多挖 6 个（剩下的留到下一波）
+PIT_DIRS_MIN = 3          # 每个坑至少 3 个方向
+PIT_DIRS_MAX = 6
+
+# 卡片自报的填法类型：深挖（把一句展开）/ 修补（改逻辑）/ 加线（在平庸坑上加巧线）
+CARD_KINDS = ("深挖", "修补", "加线")
+
+# 疑似加线的本地关键词（2026-11-26）：只提醒、不作废——「其实」这类词在正常行文里
+# 也会出现，真正的判据是汇总官的三问 + 作者自己看。
+ADDLINE_KEYWORDS = ("新角色", "新人物", "其实是", "奸细", "卧底", "内鬼", "内奸",
+                    "细作", "叛徒", "新支线", "新增人物", "新增角色")
+
+# 字段长度上限（字符）。超过 = error，不静默截断（截断会把意思剪坏）。
+FIELD_LIMITS = {
+    "title": 24,
+    "one_line": 60,
+    "why": 80,
+    "change": 120,
+    "mechanism": 320,
+    "body": 500,
+    "cost": 60,
+    "device": 20,
+}
+
+# 机制族签名的受控三词：动词 / 作用对象 / 代价。**不含装置名**——
+# 装置每本书都不同，带进签名会让跨书命中率恒为 0（历史库等于白建）。
+FACET_VERBS = ("揭示", "隐藏", "交换", "剥夺", "强制", "禁止",
+               "反转", "重复", "绑定", "继承", "计时", "预支")
+FACET_TARGETS = ("记忆", "身份", "情感", "寿命", "时间", "语言",
+                 "因果", "能力", "关系", "空间", "财物", "秘密")
+FACET_COSTS = ("痛苦", "遗忘", "暴露", "加速", "不可逆", "传染", "衰减", "转移")
+
+_FACET_TABLE = {
+    "verb": FACET_VERBS,
+    "target": FACET_TARGETS,
+    "cost": FACET_COSTS,
+}
+
+# 中英/近义 → 标准词（归一后进签名，保证不同模型的措辞能对上）
+#
+# **必须按项分开**（2026-11-24 修）：同一个英文词在不同项里意思不同——reveal/expose
+# 作动词是「揭示」，作代价是「暴露」；bond 作动词是「绑定」，作对象是「关系」。
+# 摊平成一张表时后写的覆盖前写的（pyflakes 报 dictionary key repeated），
+# 结果是 verb="reveal" 被归一成「暴露」→ 不在 FACET_VERBS 里 → 该项留空 →
+# sig_core 整条为空，查重静默退化成字面比对。
+_FACET_ALIASES = {
+    "verb": {
+        "揭示": "揭示", "揭穿": "揭示", "揭发": "揭示", "暴露真相": "揭示", "公开": "揭示",
+        "reveal": "揭示", "expose": "揭示", "uncover": "揭示",
+        "隐藏": "隐藏", "掩盖": "隐藏", "掩藏": "隐藏", "藏起": "隐藏",
+        "hide": "隐藏", "conceal": "隐藏",
+        "交换": "交换", "交易": "交换", "互换": "交换", "对换": "交换",
+        "swap": "交换", "exchange": "交换", "trade": "交换",
+        "剥夺": "剥夺", "夺走": "剥夺", "没收": "剥夺", "抽走": "剥夺",
+        "deprive": "剥夺", "strip": "剥夺", "takeaway": "剥夺",
+        "强制": "强制", "强迫": "强制", "逼迫": "强制",
+        "enforce": "强制", "force": "强制", "compel": "强制",
+        "禁止": "禁止", "禁用": "禁止", "不许": "禁止",
+        "forbid": "禁止", "ban": "禁止", "prohibit": "禁止",
+        "反转": "反转", "逆转": "反转", "翻盘": "反转",
+        "invert": "反转", "reverse": "反转", "twist": "反转",
+        "重复": "重复", "循环": "重复", "重演": "重复", "轮回": "重复",
+        "repeat": "重复", "loop": "重复", "cycle": "重复",
+        "绑定": "绑定", "捆住": "绑定", "挂钩": "绑定",
+        "bind": "绑定", "bond": "绑定", "link": "绑定",
+        "继承": "继承", "传承": "继承", "接续": "继承",
+        "inherit": "继承", "succeed": "继承",
+        "计时": "计时", "倒计时": "计时", "限时": "计时",
+        "timer": "计时", "countdown": "计时", "deadline": "计时",
+        "预支": "预支", "透支": "预支", "提前取用": "预支",
+        "advance": "预支", "borrow": "预支", "prepay": "预支",
+    },
+    "target": {
+        "记忆": "记忆", "回忆": "记忆", "memory": "记忆",
+        "身份": "身份", "人格": "身份", "identity": "身份",
+        "情感": "情感", "感情": "情感", "情绪": "情感", "emotion": "情感",
+        "feeling": "情感",
+        "寿命": "寿命", "阳寿": "寿命", "lifespan": "寿命", "lifeforce": "寿命",
+        "时间": "时间", "time": "时间",
+        "语言": "语言", "说话": "语言", "language": "语言", "speech": "语言",
+        "因果": "因果", "命运": "因果", "causality": "因果", "fate": "因果",
+        "能力": "能力", "力量": "能力", "异能": "能力", "ability": "能力",
+        "power": "能力",
+        "关系": "关系", "人际": "关系", "relationship": "关系", "bond": "关系",
+        "空间": "空间", "地点": "空间", "space": "空间", "location": "空间",
+        "财物": "财物", "金钱": "财物", "财富": "财物", "money": "财物",
+        "wealth": "财物",
+        "秘密": "秘密", "真相": "秘密", "secret": "秘密", "truth": "秘密",
+    },
+    "cost": {
+        "痛苦": "痛苦", "疼": "痛苦", "pain": "痛苦", "suffering": "痛苦",
+        "遗忘": "遗忘", "失去记忆": "遗忘", "forget": "遗忘", "amnesia": "遗忘",
+        "暴露": "暴露", "被发现": "暴露", "expose": "暴露", "reveal": "暴露",
+        "加速": "加速", "加快": "加速", "accelerate": "加速", "speed": "加速",
+        "不可逆": "不可逆", "无法挽回": "不可逆", "irreversible": "不可逆",
+        "permanent": "不可逆",
+        "传染": "传染", "扩散": "传染", "contagion": "传染", "spread": "传染",
+        "衰减": "衰减", "递减": "衰减", "变弱": "衰减", "decay": "衰减",
+        "decrease": "衰减",
+        "转移": "转移", "转移到别人": "转移", "transfer": "转移", "shift": "转移",
+    },
+}
+
+# =====================================================================
+# 字段键名别名（不同模型的口音）
+# =====================================================================
+
+_KEY_ALIASES = {
+    "title": ("title", "标题", "名称", "名字", "name", "点子名", "点子名称"),
+    "one_line": ("one_line", "oneline", "一句话", "一句话玩法", "一句话概括",
+                 "简介", "简述", "摘要", "梗概"),
+    "why": ("why", "体验", "读者体验", "为什么好玩", "好玩在哪", "爽点", "看点"),
+    "change": ("change", "改动", "改变了什么", "改变", "变化点", "改变了底稿什么",
+               "改动点", "与底稿的区别"),
+    "mechanism": ("mechanism", "机制", "怎么落地", "玩法", "做法", "落地",
+                  "实现方式", "运行机制", "具体机制"),
+    "cost": ("cost", "代价", "风险", "副作用", "成本", "代价与风险"),
+    "lane": ("lane", "路线", "方向", "类型", "类别", "所属路线"),
+    "scope": ("scope", "作用面", "作用范围", "位置", "作用位置", "落点", "改哪里"),
+    "relation": ("relation", "关系", "方式", "处理", "改法", "处理方式", "与底稿关系"),
+    "device": ("device", "装置", "中央装置", "核心装置", "核心设定"),
+    "facets": ("facets", "三词", "要素", "结构", "机制要素", "三要素", "结构要素"),
+    "body": ("body", "内容", "正文", "具体", "具体做法", "点子内容", "描述", "说明",
+             "detail", "description"),
+    "tags": ("tags", "tag", "标签", "关键词"),
+    "level": ("level", "层级", "粒度", "层次", "点子层级"),
+}
+
+
+def _norm_key(key) -> str:
+    """键名归一：小写 + 去空白/下划线/连字符/冒号（比较用）。"""
+    s = str(key or "").strip().lower()
+    for ch in ("_", "-", " ", "\t", "：", ":", "·"):
+        s = s.replace(ch, "")
+    return s
+
+
+_KEY_LOOKUP: dict[str, str] = {}
+for _std, _names in _KEY_ALIASES.items():
+    for _n in _names:
+        _KEY_LOOKUP[_norm_key(_n)] = _std
+
+# 坑相关字段（2026-11-26）**不进 `_KEY_LOOKUP`**：`lane` 已经占了「方向」「类型」
+# 两个词，抢过来会让旧卡（「类型：机制」）被当成本次填法类型，历史签名跟着错。
+# 这里单独扫一遍：只在卡片里没有 dir/kind 时补，旧字段照旧生效。
+_PIT_KEY_ALIASES = {
+    "pit": ("pit", "坑号", "坑", "槽位", "坑位"),
+    "dir": ("dir", "dirs", "方向", "填法方向", "填坑方向", "走向"),
+    "gain": ("gain", "效果", "收益", "多出什么", "多出什么效果", "读者多得到什么"),
+    "kind": ("kind", "填法", "填法类型", "点子类型", "pitkind"),
+}
+_PIT_LOOKUP: dict[str, str] = {}
+for _pstd, _pnames in _PIT_KEY_ALIASES.items():
+    for _pn in _pnames:
+        _PIT_LOOKUP[_norm_key(_pn)] = _pstd
+
+# =====================================================================
+# 默认配置
+# =====================================================================
+
+DEFAULT_OFFICERS = [
+    # 2026-11-25 去角色：不再按「路线」分工，只按模型分路（内部仍叫 officer，界面叫「模型/路」）。
+    # name/lane 只为旧数据兼容保留，新配置不再写。
+    {"id": "of_1", "enabled": True, "profile_id": 0,
+     "fallback_profile_id": 0, "count": 10},
+    {"id": "of_2", "enabled": True, "profile_id": 0,
+     "fallback_profile_id": 0, "count": 10},
+    {"id": "of_3", "enabled": True, "profile_id": 0,
+     "fallback_profile_id": 0, "count": 10},
+    {"id": "of_4", "enabled": True, "profile_id": 0,
+     "fallback_profile_id": 0, "count": 10},
+]
+
+DEFAULT_WORKBENCH = {
+    "rewrite_profile_id": 0,     # 0 = 走 synopsis 角色路由
+    "repair_profile_id": 0,      # 0 = 用出坏卡最多的那路的档案
+    "digest_profile_id": 0,      # 汇总官：0 = 跟总纲角色同一个模型
+    "spot_profile_id": 0,        # 找坑模型：0 = 跟总纲角色同一个模型（它最后要写进总纲）
+    "per_pit": 3,                # 每个坑给几个填法（2/3/5）
+    "reuse_warn": 3,             # 用过几次开始红标提醒
+    "max_parallel": 2,           # 同时在跑的路数（1~4；接力想时强制 1）
+    "base_mode": "auto",         # auto / full / digest
+    "mode": "parallel",          # parallel=各想各的 / serial=接力想
+    "digest": True,              # 每波结束自动汇总一次
+    "digest_picks": 8,           # 汇总官挑几条「建议先看」（0 = 不挑）
+    "gap_inject": True,          # 把汇总官的「缺口」带进下一波（顾问建议：可关，防锁死方向）
+    "repair": False,             # 坏卡自动批量修（默认关：新校验只提醒不作废）
+    "jailbreak": True,           # 本次带破甲（各路按自己档案的破甲设置）
+    "avoid_limit": 20,           # 事前避重塞多少条历史
+    "forbid_tropes": "",         # 禁用套路由老板自己填（默认空）
+}
+
+# 2026-11-25 之前的暗默认（界面无入口）。存量配置等于这段就清空——
+# 老板从没同意过这四条，不该继续偷偷卡点子。
+LEGACY_FORBID_TROPES = "幕后大反派\n梦中梦\n其实一切都是幻觉\n失忆后真相大白"
+
+# 给弱模型看的字面量 JSON 示例：照抄比读懂快得多
+SCHEMA_EXAMPLE = """[
+  {
+    "title": "不超过24字的填法名",
+    "body": "2-4 句，说清这个填法怎么落地、把坑填成什么（不超过320字）",
+    "pit": "P1（坑号；坑外点子写 0）",
+    "dir": "属于该坑的哪个方向",
+    "gain": "它让这一段多出什么效果（对着这个坑的「读者会失去什么」反过来答）",
+    "kind": "深挖 | 修补 | 加线 三选一",
+    "tags": ["2-3 个自由标签"],
+    "level": "总纲 | 情节 | 素材 三选一",
+    "scope": "整体层 或 分卷N，可留空"
+  }
+]"""
+
+# 章节级细节：点子不该管到这一层。注意**「第N卷」不拦**（那是结构层，合法）。
+_CHAPTER_DETAIL_RE = re.compile(
+    r"第\s*[0-9０-９一二三四五六七八九十百千]+\s*章|本章|章末|章尾|下一章|上一章"
+    r"|对白|台词|分镜|细纲|逐字稿|[①②③④⑤⑥⑦⑧⑨]")
+# 「第N卷」单独识别，用于把它们从 chapter_detail 判定里排除（防误伤）
+_VOLUME_REF_RE = re.compile(r"第\s*[0-9０-９一二三四五六七八九十百千]+\s*卷")
+
+# 空话词：出现 ≥3 次算 warn（不是 error——空话多的卡可能仍有好机制）
+_VAGUE_WORDS = ("更加", "更有张力", "更立体", "更深刻", "更丰满", "深化",
+                "升华", "更具冲击力", "更有层次")
+
+_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+# =====================================================================
+# 基础归一
+# =====================================================================
+
+def cn_to_int(raw) -> int:
+    """中文/阿拉伯数字 → int（「一」「十一」「二十一」「3」）。认不出返回 0。"""
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    s = s.replace("０", "0").replace("１", "1").replace("２", "2").replace("３", "3")
+    s = s.replace("４", "4").replace("５", "5").replace("６", "6").replace("７", "7")
+    s = s.replace("８", "8").replace("９", "9")
+    if s.isdigit():
+        return int(s)
+    if s in _CN_NUM:
+        return _CN_NUM[s]
+    # 十一 ~ 九十九
+    if "十" in s:
+        head, _, tail = s.partition("十")
+        tens = _CN_NUM.get(head, 1) if head else 1
+        ones = _CN_NUM.get(tail, 0) if tail else 0
+        if head and head not in _CN_NUM:
+            return 0
+        if tail and tail not in _CN_NUM:
+            return 0
+        return tens * 10 + ones
+    return 0
+
+
+def norm_text(text) -> str:
+    """比对用的强归一：全角转半角、去所有空白与常见标点、小写。
+
+    只用于签名/相似度比较，**绝不用于展示或落库**（会把正文改坏）。
+    """
+    s = str(text or "")
+    out = []
+    for ch in s:
+        code = ord(ch)
+        if 0xFF01 <= code <= 0xFF5E:      # 全角 ASCII → 半角
+            ch = chr(code - 0xFEE0)
+        elif code == 0x3000:              # 全角空格
+            ch = " "
+        out.append(ch)
+    s = "".join(out).lower()
+    return re.sub(r"[\s\u200b\ufeff。，、；：！？…—\-—~～“”‘’\"'（）()《》【】\[\]{}<>·.,;:!?/\\|*#]", "", s)
+
+
+def lane_of(raw) -> str:
+    """旧卡路线归一：认得就返回受控词，认不出返回空串。
+
+    2026-11-25 去角色后新卡不再要求 lane；这里只服务于旧数据的展示与历史签名读取。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    for lane in LANES:
+        if lane in s:
+            return lane
+    return ""
+
+
+def relation_of(raw) -> str:
+    """与底稿的关系归一：认「替换/强化/新增」及其近义；认不出返回空串（交给校验报错）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    for rel in RELATIONS:
+        if rel in s:
+            return rel
+    low = _norm_key(s)
+    table = {
+        "replace": "替换", "replacement": "替换", "change": "替换", "rewrite": "替换",
+        "enhance": "强化", "strengthen": "强化", "improve": "强化", "reinforce": "强化",
+        "add": "新增", "append": "新增", "insert": "新增", "extend": "新增",
+    }
+    if low in table:
+        return table[low]
+    if "替换" in s or "替代" in s or "换掉" in s:
+        return "替换"
+    if "强化" in s or "加强" in s or "放大" in s:
+        return "强化"
+    if "新增" in s or "增加" in s or "补充" in s:
+        return "新增"
+    return ""
+
+
+def scope_of(raw) -> str:
+    """作用面归一 → 「整体层」/「分卷N」（N 为阿拉伯数字）/ 其它原样小写串。
+
+    「新增卷」「新卷」不合法：**工作台只改已有段落，不加卷**——加卷不会同步分卷表，
+    新卷会在后续大纲环节静默丢失，且重新锁定会被判「换纲」清空章节。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "整体层" in s or "全书" in s or "整体" in s:
+        return "整体层"
+    if "新增卷" in s or "新卷" in s or "加卷" in s:
+        return "新增卷"
+    m = re.search(r"分卷\s*[：:]?\s*([0-9０-９一二三四五六七八九十百千]+)", s)
+    if m:
+        n = cn_to_int(m.group(1))
+        if n > 0:
+            return f"分卷{n}"
+    m = re.search(r"[第]?\s*([0-9０-９一二三四五六七八九十百千]+)\s*卷", s)
+    if m:
+        n = cn_to_int(m.group(1))
+        if n > 0:
+            return f"分卷{n}"
+    return s
+
+
+def scope_index(scope: str) -> int:
+    """「分卷3」→ 3；「整体层」→ 0；其它 → -1。"""
+    m = re.match(r"^分卷\s*(\d+)$", str(scope or "").strip())
+    return int(m.group(1)) if m else 0
+
+
+def facets_of(raw) -> dict:
+    """三词要素归一。
+
+    接受 dict / "动词|对象|代价" / "动词,对象,代价" / 双语混写。
+    任一缺失或不在词表 → 该项留空（`signature` 见缺项就把 sig_core 记空，
+    只走字面查重——宁可少一层查重，也不要把错签名写进历史库）。
+    """
+    out = {"verb": "", "target": "", "cost": ""}
+    if not raw:
+        return out
+    if isinstance(raw, dict):
+        src = {}
+        for k, v in raw.items():
+            kk = _norm_key(k)
+            if kk in ("verb", "动词", "动作", "action", "how"):
+                src["verb"] = v
+            elif kk in ("target", "对象", "作用对象", "object", "what", "受体"):
+                src["target"] = v
+            elif kk in ("cost", "代价", "价格", "price", "risk"):
+                src["cost"] = v
+    else:
+        parts = [p for p in re.split(r"[|｜,，/、;；]+", str(raw)) if str(p).strip()]
+        keys = ("verb", "target", "cost")
+        src = {}
+        for i, part in enumerate(parts[:3]):
+            src[keys[i]] = part
+        # 允许只给 1~2 个词并带中文标签，如「动词：交换」
+        for part in parts:
+            p = str(part)
+            if "：" in p or ":" in p:
+                label, _, value = re.split(r"[：:]", p, maxsplit=1)
+                lk = _norm_key(label)
+                if lk in ("verb", "动词", "动作"):
+                    src["verb"] = value
+                elif lk in ("target", "对象", "作用对象"):
+                    src["target"] = value
+                elif lk in ("cost", "代价"):
+                    src["cost"] = value
+    for key in ("verb", "target", "cost"):
+        val = str(src.get(key) or "").strip()
+        if not val:
+            continue
+        table = _FACET_ALIASES[key]
+        val = table.get(val) or table.get(val.lower()) or ""
+        if val in _FACET_TABLE[key]:
+            out[key] = val
+    return out
+
+
+def facets_text(facets: dict) -> str:
+    """三词给老板看的写法：「交换 · 记忆 · 遗忘」；缺项用「?」。"""
+    if not isinstance(facets, dict) or not any(facets.values()):
+        return ""
+    return " · ".join((facets.get(k) or "?") for k in ("verb", "target", "cost"))
+
+
+# =====================================================================
+# 解析（不同模型的输出差异都在这里吃掉）
+# =====================================================================
+
+def _first_sentence(text: str, limit: int) -> str:
+    """取第一句（句号/叹号/问号/分号/换行都算断句），超长补省略号。"""
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not s:
+        return ""
+    m = re.search(r"[^。！？；!?;]{1,%d}[。！？；!?;]?" % max(8, limit), s)
+    out = (m.group(0) if m else s[:limit]).strip()
+    if len(out) > limit:
+        out = out[:limit - 1].rstrip() + "…"
+    return out
+
+
+def level_of(raw) -> str:
+    """层级归一：认「素材/情节」，其余（含空）都算「总纲」。"""
+    s = str(raw or "").strip()
+    if not s:
+        return "总纲"
+    if "素材" in s or "细节" in s or "道具" in s:
+        return "素材"
+    if "情节" in s or "剧情" in s or "事件" in s:
+        return "情节"
+    return "总纲"
+
+
+def _tags_of(raw) -> list[str]:
+    """标签归一：list / 逗号分隔串都认，去 #、去重、最多 3 个、每个 ≤12 字。"""
+    if isinstance(raw, str):
+        parts = re.split(r"[,，、;；|/]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = []
+    out: list[str] = []
+    for p in parts:
+        s = re.sub(r"\s+", " ", str(p)).strip().lstrip("#")
+        if s and s not in out:
+            out.append(s[:12])
+        if len(out) >= 3:
+            break
+    return out
+
+
+# =====================================================================
+# 坑（2026-11-26：先找坑、再填坑）
+# =====================================================================
+
+def pit_of(raw) -> str:
+    """坑号归一：「P1」「p 1」「坑1」「1」→「P1」；「0」「坑外」「—」→「0」；空/认不出 → ""。
+
+    **空串 ≠ 0**：空串是「旧卡，没分坑」，0 是「明确自报的坑外点子」。界面把两者
+    都归到「坑外 / 未分坑」，但验收时只有 0 才按坑外处理。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s in ("0", "０", "坑外", "坑外点子", "—", "-", "无", "none", "None", "null"):
+        return "0"
+    m = re.search(r"[Pp]\s*([0-9０-９]+)", s)
+    if m:
+        num = cn_to_int(m.group(1))
+        return f"P{num}" if num > 0 else "0"
+    m = re.search(r"(?:坑|坑号|第)\s*([0-9０-９]+)", s)
+    if m:
+        num = cn_to_int(m.group(1))
+        return f"P{num}" if num > 0 else "0"
+    if re.fullmatch(r"[0-9０-９]+", s):
+        num = cn_to_int(s)
+        return f"P{num}" if num > 0 else "0"
+    return ""
+
+
+def kind_of(raw) -> str:
+    """填法类型归一：深挖 / 修补 / 加线。认不出 → 空串（旧卡与没自报的卡）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "加线" in s or "新线" in s or "支线" in s or "加新" in s:
+        return "加线"
+    if "修补" in s or "修法" in s or "补逻辑" in s or "改逻辑" in s or "改正" in s:
+        return "修补"
+    if "深挖" in s or "挖深" in s or "展开" in s or "做实" in s:
+        return "深挖"
+    return ""
+
+
+def pit_kind_of(raw) -> str:
+    """坑类型归一：薄 / 理 / 平 / 你指定。**认不出按薄处处理**（宁可多挖一处）。"""
+    s = str(raw or "").strip()
+    if not s:
+        return "薄"
+    if s in _PIT_KIND_ALIASES:
+        return _PIT_KIND_ALIASES[s]
+    for key, val in _PIT_KIND_ALIASES.items():
+        if key and key in s:
+            return val
+    return "薄"
+
+
+def dirs_of(raw) -> list[str]:
+    """方向归一：「a/b/c」「a、b、c」、list 都认；去重、去「由你判断」占位、最多 6 个。"""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = re.split(r"[\/｜|、,，;；]+", str(raw or ""))
+    out: list[str] = []
+    for p in parts:
+        s = re.sub(r"\s+", " ", str(p)).strip()
+        if not s or s in ("由你判断", "由你判断 ", "任意", "不限"):
+            continue
+        if s not in out:
+            out.append(s[:24])
+        if len(out) >= PIT_DIRS_MAX:
+            break
+    return out
+
+
+def normalize_spot(raw, index: int = 1) -> dict:
+    """把一个坑压成统一结构。dict / 半结构化都能吃，永不抛异常。
+
+    `warn` 只放**程序核对出来**的问题（锚句对不上底稿、缺必填），界面打黄标用；
+    被查出的坑**不删**——作者可以自己改锚句或直接删。
+    """
+    pit = {"id": "", "kind": "薄", "title": "", "anchor": "", "lack": "",
+           "effect": "", "dirs": [], "scope": "", "checked": True, "warn": ""}
+    if isinstance(raw, (list, tuple)):
+        # 解析中间态：[类型, 坑名, 原句, 缺什么, 失去什么, 方向, 落点]
+        vals = list(raw) + [""] * 8
+        raw = {"kind": vals[0], "title": vals[1], "anchor": vals[2], "lack": vals[3],
+               "effect": vals[4], "dirs": vals[5], "scope": vals[6]}
+    if not isinstance(raw, dict):
+        return pit
+    pit["id"] = pit_of(raw.get("id") or raw.get("pit")) or f"P{max(1, int(index))}"
+    pit["kind"] = pit_kind_of(raw.get("kind") or raw.get("type"))
+    pit["title"] = re.sub(r"\s+", " ", str(raw.get("title") or raw.get("name") or "")).strip()
+    pit["anchor"] = str(raw.get("anchor") or raw.get("quote") or "").strip()
+    pit["lack"] = str(raw.get("lack") or raw.get("missing") or "").strip()
+    pit["effect"] = str(raw.get("effect") or raw.get("lose") or "").strip()
+    pit["dirs"] = dirs_of(raw.get("dirs") or raw.get("dir"))
+    pit["scope"] = scope_of(raw.get("scope") or raw.get("land"))
+    checked = raw.get("checked")
+    pit["checked"] = True if checked is None else _as_bool(checked, True)
+    if pit["title"]:
+        pit["title"] = pit["title"][:20]
+    elif pit["anchor"]:
+        pit["title"] = re.sub(r"\s+", "", pit["anchor"])[:12]
+    if not pit["title"]:
+        pit["title"] = f"坑{index}"
+    if len(pit["dirs"]) < PIT_DIRS_MIN:
+        pit["dirs"] = pit["dirs"] + ["由你判断"]
+    return pit
+
+
+def normalize_spots(raw) -> dict:
+    """坑清单归一：{"core","keep","pits"}。旧批次没有 spots → 空清单（界面归「未分坑」）。
+
+    永不抛异常：坏 JSON / 非 dict 一律当「没有坑」，绝不让整页崩。
+    """
+    out = {"core": "", "keep": "", "pits": []}
+    data = raw
+    if isinstance(data, str):
+        s = data.strip()
+        data = None
+        if s:
+            try:
+                data = json.loads(s)
+            except (TypeError, ValueError):
+                data = None
+    if not isinstance(data, dict):
+        return out
+    out["core"] = re.sub(r"\s+", " ", str(data.get("core") or "")).strip()
+    out["keep"] = re.sub(r"\s+", " ", str(data.get("keep") or "")).strip()
+    pits = data.get("pits")
+    if not isinstance(pits, list):
+        return out
+    seen: set[str] = set()
+    checked_n = 0
+    for i, item in enumerate(pits, 1):
+        pit = normalize_spot(item, i)
+        if pit["id"] in seen:            # 重号：顺移，别把两个坑合并
+            n = 1
+            while f"P{n}" in seen:
+                n += 1
+            pit["id"] = f"P{n}"
+        seen.add(pit["id"])
+        # 勾选上限在这里兜底（找坑一次给你 8 个坑时，超出的自动不勾）：
+        # 界面上限只挡手动点，挡不住模型一次返回 8 个。
+        if pit.get("checked"):
+            checked_n += 1
+            if checked_n > MAX_CHECKED_PITS:
+                pit["checked"] = False
+        out["pits"].append(pit)
+        if len(out["pits"]) >= MAX_PITS:
+            break
+    return out
+
+
+def spots_of_extra(extra) -> dict:
+    """批次 `extra_json["spots"]` → 归一的坑清单（旧批次没有 → 空）。"""
+    if isinstance(extra, str):
+        try:
+            extra = json.loads(extra or "{}")
+        except (TypeError, ValueError):
+            extra = {}
+    if not isinstance(extra, dict):
+        return normalize_spots(None)
+    return normalize_spots(extra.get("spots"))
+
+
+def checked_pits(spots) -> list[dict]:
+    """勾选要挖的坑（去重、按 id 数字升序：勾选顺序不影响分配）。"""
+    pits = normalize_spots(spots)["pits"]
+    out = [p for p in pits if p.get("checked")]
+    out.sort(key=lambda p: (cn_to_int(str(p.get("id") or "").lstrip("Pp")), p.get("id") or ""))
+    return out
+
+
+def pit_by_id(spots, pit_id: str) -> dict:
+    target = pit_of(pit_id)
+    for p in normalize_spots(spots)["pits"]:
+        if p.get("id") == target:
+            return p
+    return {}
+
+
+def pit_label(pit: dict) -> str:
+    """一行标签：「P1 薄 · 受刑段只有四个字」——中栏组头与卡片徽标共用一份口径。"""
+    pid = str(pit.get("id") or "")
+    kind = str(pit.get("kind") or "")
+    title = str(pit.get("title") or "")
+    return " ".join(x for x in (pid, kind) if x) + (f" · {title}" if title else "")
+
+
+def normalize_card(raw) -> dict:
+    """把任意形状的原始卡片压成统一结构（旧 11 字段卡与新轻卡都认）。
+
+    2026-11-25 起必填只有 title + body：
+    - 缺 title / one_line → 用正文首句补；
+    - 旧卡没有 body → 用 mechanism（再退 change / one_line）兜底；
+    - tags / level 新字段，旧卡没有就空列表 / 「总纲」。
+    整条没有任何内容才返回只带空字段的卡（由 `validate_card` 判 error）。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    # 单层嵌套兜底：{"idea": {...}} / {"card": {...}}
+    for wrapper in ("idea", "card", "item", "点子"):
+        inner = raw.get(wrapper)
+        if isinstance(inner, dict) and not any(
+                _KEY_LOOKUP.get(_norm_key(k)) == "title" for k in raw):
+            raw = inner
+            break
+    picked: dict[str, object] = {}
+    for k, v in raw.items():
+        std = _KEY_LOOKUP.get(_norm_key(k))
+        if std and std not in picked:
+            picked[std] = v
+    card = {}
+    for field in ("title", "body", "one_line", "why", "change", "mechanism",
+                  "cost", "lane", "scope", "relation", "device"):
+        val = picked.get(field)
+        card[field] = "" if val is None else str(val).strip()
+    card["lane"] = lane_of(card["lane"])
+    card["scope"] = scope_of(card["scope"])
+    card["relation"] = relation_of(card["relation"])
+    card["facets"] = facets_of(picked.get("facets"))
+    card["tags"] = _tags_of(picked.get("tags"))
+    card["level"] = level_of(picked.get("level"))
+    # 坑相关字段（2026-11-26）：单独扫一遍，**不覆盖**上面的 lane/scope 归一结果。
+    # 空串 = 旧卡 / 没分坑；pit 明确写 0 才是「坑外点子」。
+    pit_picked: dict[str, object] = {}
+    for k, v in raw.items():
+        std = _PIT_LOOKUP.get(_norm_key(k))
+        if std and std not in pit_picked:
+            pit_picked[std] = v
+    card["pit"] = pit_of(pit_picked.get("pit"))
+    card["dir"] = re.sub(r"\s+", " ", str(pit_picked.get("dir") or "")).strip()[:40]
+    card["gain"] = str(pit_picked.get("gain") or "").strip()
+    card["kind"] = kind_of(pit_picked.get("kind"))
+
+    if not card["body"]:
+        card["body"] = card["mechanism"] or card["change"] or card["one_line"]
+    if not card["mechanism"]:
+        card["mechanism"] = card["body"]
+    if not card["title"]:
+        card["title"] = _first_sentence(card["body"], 24).rstrip("。！？；!?;")
+    if not card["one_line"]:
+        card["one_line"] = _first_sentence(card["body"], 60)
+    return card
+
+
+def parse_cards(text: str) -> dict:
+    """从模型输出里取点子卡数组。
+
+    返回 {"cards": [...], "error": "", "warn": [...]}：
+    - 先剥完成标志（`build_bare` 无条件注入「输出完成标志」协议，模型很可能在
+      JSON 数组后面补一行【生成完毕】；`ai_task` 链路已剥过一次，这里幂等兜底）；
+    - 再走 `jsonx.extract_json_list`（围栏/前后缀说明/截断抢救/裸词补引号全在里面）；
+    - 解析失败才试一次全角引号抢救（**只换引号，不换全角冒号**——换冒号会伤正文）；
+    - 顶层是 {"cards": [...]} 这类包装时展开。
+    """
+    warn: list[str] = []
+    raw = text or ""
+    try:
+        from .endmark import strip_end_mark
+        cleaned, _hit = strip_end_mark(raw)
+        if cleaned.strip():
+            raw = cleaned
+    except Exception:
+        pass
+    if not raw.strip():
+        return {"cards": [], "error": "输出为空", "warn": warn}
+
+    try:
+        from . import jsonx
+    except Exception:
+        return {"cards": [], "error": "JSON 解析模块不可用", "warn": warn}
+
+    items, err = jsonx.extract_json_list(raw)
+    if items is None:
+        mined = raw.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+        items, err2 = jsonx.extract_json_list(mined)
+        if items is not None:
+            warn.append("全角引号已自动修正")
+            err = None
+        else:
+            err = err2 or err
+
+    if items is None:
+        return {"cards": [], "error": str(err or "不是合法 JSON"), "warn": warn}
+
+    # 顶层包装：单个对象里挂着 cards/ideas/items 数组
+    if len(items) == 1 and isinstance(items[0], dict):
+        for key in ("cards", "ideas", "items", "data", "result", "点子", "候选"):
+            inner = items[0].get(key)
+            if isinstance(inner, list) and inner:
+                items = inner
+                break
+
+    cards: list[dict] = []
+    for it in items:
+        card = normalize_card(it)
+        if card:
+            cards.append(card)
+        else:
+            warn.append("丢弃了 1 个非对象条目")
+    if not cards:
+        return {"cards": [], "error": "解析出的条目里没有可用点子卡", "warn": warn}
+    return {"cards": cards, "error": "", "warn": warn}
+
+
+def parse_spots(text: str, *, base: str = "", limit: int = MAX_PITS) -> dict:
+    """解析找坑模型的逐行输出。**永不抛异常**；一行都认不出才 error。
+
+    协议（全/半角分隔符与 Markdown 装饰都认）：
+      @ 核心：一句话
+      K 不能动：主线结局；人物底线；时代背景
+      P1 薄｜坑名｜底稿原句｜现在缺什么｜读者会失去什么｜方向1/方向2｜落点
+
+    - 类型只认薄/理/平/你指定，认不出按薄处（宁可多挖一处）；
+    - 锚句逐字核对：`norm_text` 后不是底稿子串 → 该坑打 `warn`（**不删**，作者可改）；
+    - 超过 `limit` 只保留前 limit 个并记 warn（按模型给的「不改就最可惜」排序）。
+    """
+    out = {"core": "", "keep": "", "pits": [], "error": "", "warn": [],
+           "raw": text or ""}
+    base_norm = norm_text(base)
+    lines = [ln.strip() for ln in (text or "").splitlines()]
+    for raw_line in lines:
+        line = raw_line.lstrip("-*·> ").strip()
+        if not line:
+            continue
+        # 去掉 Markdown 粗体/行内代码装饰，但不碰正文里的星号
+        line = re.sub(r"^(\*\*|__)(.*)\1$", r"\2", line).strip()
+        flat = line.replace("｜", "|")
+        # --- 核心 ---
+        m = re.match(r"^[@＠]\s*(?:核心\s*[：:|｜]\s*)?(.*)$", flat)
+        if m and not out["core"]:
+            out["core"] = m.group(1).strip()
+            continue
+        m = re.match(r"^核心\s*[：:|｜]\s*(.*)$", flat)
+        if m and not out["core"]:
+            out["core"] = m.group(1).strip()
+            continue
+        # --- 不能动 ---
+        m = re.match(r"^[Kk]\s*(?:不能动\s*[：:|｜]\s*)?(.*)$", flat)
+        if m and not out["keep"]:
+            out["keep"] = m.group(1).strip()
+            continue
+        m = re.match(r"^不能动\s*[：:|｜]\s*(.*)$", flat)
+        if m and not out["keep"]:
+            out["keep"] = m.group(1).strip()
+            continue
+        # --- 坑 ---
+        m = re.match(r"^[Pp]\s*([0-9０-９]+)\s*[.、:：]?\s*(.*)$", flat)
+        if not m:
+            continue
+        if len(out["pits"]) >= int(limit or MAX_PITS):
+            out["warn"].append(f"坑超过 {limit} 个，只保留前 {limit} 个")
+            break
+        num = cn_to_int(m.group(1)) or (len(out["pits"]) + 1)
+        rest = m.group(2)
+        parts = [p.strip() for p in rest.split("|")]
+        # 第一段可能只剩类型（「薄」「薄处」），也可能直接是坑名
+        kind = pit_kind_of(parts[0]) if parts else "薄"
+        if parts and _looks_like_pit_kind(parts[0]):
+            parts = parts[1:]
+        pit = normalize_spot({
+            "id": f"P{num}",
+            "kind": kind,
+            "title": parts[0] if len(parts) > 0 else "",
+            "anchor": parts[1] if len(parts) > 1 else "",
+            "lack": parts[2] if len(parts) > 2 else "",
+            "effect": parts[3] if len(parts) > 3 else "",
+            "dirs": parts[4] if len(parts) > 4 else "",
+            "scope": parts[5] if len(parts) > 5 else "",
+        }, num)
+        warn = ""
+        if not pit.get("anchor"):
+            warn = "没写底稿原句（必须逐字抄一句底稿）"
+        elif base_norm and norm_text(pit["anchor"]) not in base_norm:
+            warn = "锚句对不上底稿"
+        elif not pit.get("effect"):
+            warn = "没写「读者会失去什么」"
+        pit["warn"] = warn
+        if warn:
+            out["warn"].append(f"{pit['id']} {warn}")
+        out["pits"].append(pit)
+    if not (out["pits"] or out["core"] or out["keep"]):
+        out["error"] = "找坑输出无法解析（没有认出任何一行）"
+    if out["pits"] and len(out["pits"]) < 3:
+        out["warn"].append("只找到不到 3 个坑：总纲可能已经够细，也可以直接去分卷")
+    return out
+
+
+def _looks_like_pit_kind(text: str) -> bool:
+    """这一段是不是「只有类型词」（薄/薄处/理/不合理/平/平庸/你指定）。"""
+    s = re.sub(r"[\s\[\]（）()【】]", "", str(text or ""))
+    if not s or len(s) > 6:
+        return False
+    return s in _PIT_KIND_ALIASES
+
+
+def goal_pits(goal: str, *, start: int = 1) -> list[dict]:
+    """把「想挖什么」的每一行转成「你指定」的坑（一行一个）。
+
+    这两处是同一个东西：老板手写的每一行既进找坑任务（别重复提），也直接进填坑
+    任务（照这个挖）。返回的坑 `checked=True`——是他自己写的，当然要挖。
+    """
+    out: list[dict] = []
+    for ln in str(goal or "").splitlines():
+        s = re.sub(r"^\s*[-*·\d.、)）]+\s*", "", ln).strip()
+        if not s:
+            continue
+        out.append(normalize_spot({
+            "id": f"P{start + len(out)}",
+            "kind": "你指定",
+            "title": s[:20],
+            "anchor": "",
+            "lack": s,
+            "effect": "",
+            "dirs": ["由你判断"],
+            "scope": "由你判断",
+        }, start + len(out)))
+    return out
+
+
+def merge_spots(*groups) -> dict:
+    """合并多份坑清单（找坑结果 + 你指定 + 手写）：按 id 去重，后者不覆盖前者。"""
+    out = {"core": "", "keep": "", "pits": []}
+    seen: set[str] = set()
+    for g in groups:
+        if not g:
+            continue
+        data = normalize_spots(g) if not isinstance(g, dict) or "pits" not in g else g
+        if not out["core"] and data.get("core"):
+            out["core"] = str(data.get("core") or "")
+        if not out["keep"] and data.get("keep"):
+            out["keep"] = str(data.get("keep") or "")
+        for pit in data.get("pits") or []:
+            pid = str(pit.get("id") or "")
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            out["pits"].append(dict(pit))
+    out["pits"].sort(key=lambda p: (cn_to_int(str(p.get("id") or "").lstrip("Pp")),
+                                    str(p.get("id") or "")))
+    return out
+
+
+def normalize_officers(raw) -> tuple[list[dict], list[str]]:
+    """模型路配置归一。**永不抛异常**：坏 JSON 回落默认 4 路。
+
+    2026-11-25 去角色：每路只认 id/enabled/profile_id/fallback_profile_id/count/
+    temperature/max_tokens；旧配置里的 name/lane/route/focus 不再参与分工（保留 name
+    仅为旧数据展示）。count 夹 1~20；旧默认为「4 路 × 2 条」时整体提到 10 条。
+    """
+    warn: list[str] = []
+    data = raw
+    if isinstance(data, str):
+        s = data.strip()
+        if not s:
+            data = None
+        else:
+            try:
+                data = json.loads(s)
+            except (TypeError, ValueError):
+                warn.append("模型配置不是合法 JSON，已回落默认 4 路")
+                data = None
+    if isinstance(data, dict):
+        data = data.get("officers") or data.get("list") or None
+    if not isinstance(data, list) or not data:
+        if data is not None:
+            warn.append("模型配置为空或格式不对，已回落默认 4 路")
+        return [dict(o) for o in DEFAULT_OFFICERS], warn
+
+    out: list[dict] = []
+    raw_counts: list[int] = []
+    for i, item in enumerate(data, 1):
+        if not isinstance(item, dict):
+            continue
+        oid = str(item.get("id") or "").strip() or f"of_{i}"
+        try:
+            count = int(item.get("count") or 10)
+        except (TypeError, ValueError):
+            count = 10
+        count = max(1, min(20, count))
+        temp = item.get("temperature")
+        if temp in (None, "", "none", "null"):
+            temp = None
+        else:
+            try:
+                temp = float(temp)
+                temp = max(0.0, min(1.5, temp))
+            except (TypeError, ValueError):
+                temp = None
+        try:
+            max_tokens = int(item.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            max_tokens = 0
+        out.append({
+            "id": oid,
+            "name": str(item.get("name") or "").strip(),
+            "enabled": _as_bool(item.get("enabled"), True),
+            "profile_id": _safe_int(item.get("profile_id"), 0),
+            "profile_name": str(item.get("profile_name") or "").strip(),
+            "fallback_profile_id": _safe_int(item.get("fallback_profile_id"), 0),
+            "count": count,
+            "temperature": temp,
+            "max_tokens": (max_tokens if max_tokens > 0 else None),
+        })
+        raw_counts.append(count)
+    if not out:
+        warn.append("模型配置里没有可用条目，已回落默认 4 路")
+        return [dict(o) for o in DEFAULT_OFFICERS], warn
+    # 旧默认迁移：4 路 × 2 条是旧版固定默认（老板没处改出别的 2 条组合的概率极低）
+    if len(out) >= 3 and all(c == 2 for c in raw_counts):
+        for o in out:
+            o["count"] = 10
+    return out, warn
+
+
+def normalize_workbench(raw) -> dict:
+    """工作台设置归一：坏 JSON / 越界值一律回落默认，永不抛异常。"""
+    cfg = dict(DEFAULT_WORKBENCH)
+    data = raw
+    if isinstance(data, str):
+        s = data.strip()
+        data = None
+        if s:
+            try:
+                data = json.loads(s)
+            except (TypeError, ValueError):
+                data = None
+    if not isinstance(data, dict):
+        return cfg
+    for key in ("rewrite_profile_id", "repair_profile_id", "digest_profile_id",
+                "spot_profile_id"):
+        cfg[key] = max(0, _safe_int(data.get(key), cfg[key]))
+    for key in ("reuse_warn", "avoid_limit"):
+        cfg[key] = max(1, _safe_int(data.get(key), cfg[key]))
+    # 每坑几个填法：只认 2/3/5（4 会让 3 个坑正好用满 12 条，反而给不出坑外点子）
+    per_pit = _safe_int(data.get("per_pit"), cfg["per_pit"])
+    cfg["per_pit"] = per_pit if per_pit in (2, 3, 5) else 3
+    cfg["digest_picks"] = max(0, min(12, _safe_int(data.get("digest_picks"), cfg["digest_picks"])))
+    cfg["max_parallel"] = max(1, min(4, _safe_int(data.get("max_parallel"), cfg["max_parallel"])))
+    mode = str(data.get("base_mode") or "").strip().lower()
+    cfg["base_mode"] = mode if mode in ("auto", "full", "digest") else "auto"
+    run_mode = str(data.get("mode") or "").strip().lower()
+    cfg["mode"] = "serial" if run_mode in ("serial", "接力", "chain") else "parallel"
+    cfg["repair"] = _as_bool(data.get("repair"), False)
+    cfg["digest"] = _as_bool(data.get("digest"), True)
+    cfg["gap_inject"] = _as_bool(data.get("gap_inject"), True)
+    # 「本次带破甲」也要记住：默认开，但老板关过一次就该一直关着（2026-11-25）。
+    cfg["jailbreak"] = _as_bool(data.get("jailbreak"), True)
+    tropes = data.get("forbid_tropes")
+    if isinstance(tropes, (list, tuple)):
+        tropes = "\n".join(str(t) for t in tropes)
+    if isinstance(tropes, str):
+        # 旧版暗默认整段等于默认值 → 清空（老板从没编辑过它）
+        cfg["forbid_tropes"] = "" if tropes.strip() == LEGACY_FORBID_TROPES else tropes
+    return cfg
+
+
+def _as_bool(value, default: bool) -> bool:
+    """宽松布尔：兼容 "0"/"false"/"no"/"off" 这类存档写法。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _safe_int(value, default: int = 0) -> int:
+    try:
+        return int(str(value).strip().split(".")[0])
+    except (TypeError, ValueError, AttributeError):
+        return default
+
+
+def split_forbidden(forbid) -> list[str]:
+    """禁用套路表（一行一个）→ 列表。空/空白项忽略。"""
+    if isinstance(forbid, (list, tuple)):
+        lines = [str(x) for x in forbid]
+    else:
+        lines = str(forbid or "").splitlines()
+    return [ln.strip() for ln in lines if ln and ln.strip()]
+
+
+# =====================================================================
+# 校验
+# =====================================================================
+
+def _card_full_text(card: dict) -> str:
+    tags = " ".join(str(t) for t in (card.get("tags") or []))
+    return " ".join(str(card.get(k) or "") for k in
+                    ("title", "body", "one_line", "why", "change", "mechanism",
+                     "cost", "device")) + " " + tags
+
+
+def validate_card(card: dict, *, base_indexes=None, forbidden=()) -> list[dict]:
+    """单卡校验。**只有「整条没内容 / 命中禁用套路」是 error**（不可勾选），
+    其余一律 warn：2026-11-25 起头脑风暴不再被表格卡住。
+
+    base_indexes：底稿里存在的卷号集合。落点写错只提醒，吸收时按「落点由你判断」处理。
+    """
+    issues: list[dict] = []
+
+    def add(code, level, note):
+        issues.append({"code": code, "level": level, "note": note})
+
+    if not card:
+        add("schema_missing", "error", "不是有效卡片")
+        return issues
+
+    if not str(card.get("body") or "").strip():
+        add("schema_missing", "error", "整条没有内容")
+
+    over = []
+    for field, limit in FIELD_LIMITS.items():
+        val = str(card.get(field) or "")
+        if len(val) > limit:
+            over.append(f"{field} {len(val)}/{limit}")
+    if over:
+        add("too_long", "warn", "超出长度上限（不影响使用）：" + "、".join(over))
+
+    body = str(card.get("body") or "")
+    if body and len(body) < 40:
+        add("too_short", "warn", "内容少于 40 字，可能太笼统")
+
+    scope = str(card.get("scope") or "")
+    if scope:
+        if scope == "新增卷":
+            add("scope_hint", "warn", "工作台不支持新增卷（加卷请到分卷页），吸收时按「落点由你判断」")
+        elif scope != "整体层":
+            idx = scope_index(scope)
+            if idx <= 0:
+                add("scope_hint", "warn",
+                    f"落点「{scope}」不是「整体层」或「分卷N」，吸收时按「落点由你判断」")
+            elif base_indexes is not None and idx not in base_indexes:
+                add("scope_hint", "warn", f"底稿里没有{scope}，吸收时按「落点由你判断」")
+
+    text = _card_full_text(card)
+    hit = [t for t in split_forbidden(forbidden) if t and t in text]
+    if hit:
+        add("forbidden_trope", "error", "命中禁用套路：" + "、".join(hit[:3]))
+
+    # 章节级细节（先把「第N卷」抹掉再判，避免把合法的结构层表述误伤）
+    probe = _VOLUME_REF_RE.sub("", text)
+    if _CHAPTER_DETAIL_RE.search(probe):
+        add("chapter_detail", "warn", "写到章节/对白/分镜这一层了，吸收时会按玩法处理")
+
+    # 疑似新人物 / 新线（2026-11-26）：本地关键词只提醒、不作废——真正的判据是
+    # 汇总官的三问与作者自己看。这条存在的意义是让老板在勾选前就看见风险。
+    hit_words = [w for w in ADDLINE_KEYWORDS if w in text]
+    if hit_words:
+        add("addline_hint", "warn",
+            "疑似新人物或新线（" + "、".join(hit_words[:3])
+            + "），请核对是否只动已有场景")
+
+    vague = sum(text.count(w) for w in _VAGUE_WORDS)
+    if vague >= 3:
+        add("vague", "warn", f"「更加/更深刻」这类空话出现 {vague} 次，说服力弱")
+    return issues
+
+
+def device_consensus(cards: list[dict]) -> str:
+    """全批中央装置多数票。全批都空 → 空串（不检查，避免全空时互相误报）。"""
+    counts: dict[str, int] = {}
+    names: dict[str, str] = {}
+    for c in cards or []:
+        dev = str(c.get("device") or "").strip()
+        if not dev:
+            continue
+        key = norm_text(dev)
+        counts[key] = counts.get(key, 0) + 1
+        names.setdefault(key, dev)
+    if not counts:
+        return ""
+    best = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+    return names.get(best[0], "")
+
+
+def validate_batch(cards: list[dict], *, base_indexes=None, forbidden=()) -> tuple[list[dict], dict]:
+    """整批校验：给每张卡挂 issues/sig/selectable，返回 (cards, stats)。
+
+    装置多数票仍算出来（吸收反馈要用），但不再参与单卡校验。
+    """
+    cards = list(cards or [])
+    consensus = device_consensus(cards)
+    stats = {"total": len(cards), "ok": 0, "error": 0, "warn": 0, "merged": 0, "clusters": 0}
+    for card in cards:
+        issues = validate_card(card, base_indexes=base_indexes, forbidden=forbidden)
+        card["issues"] = issues
+        has_error = any(i["level"] == "error" for i in issues)
+        card["selectable"] = 0 if has_error else 1
+        core, exact, shown = signature(card)
+        card["sig_core"], card["sig_exact"], card["sig_text"] = core, exact, shown
+        if has_error:
+            stats["error"] += 1
+        else:
+            stats["ok"] += 1
+        if any(i["level"] == "warn" for i in issues):
+            stats["warn"] += 1
+    stats["device"] = consensus
+    return cards, stats
+
+
+def signature(card: dict) -> tuple[str, str, str]:
+    """算 (sig_core, sig_exact, sig_text)。
+
+    - sig_exact：正文（body，旧卡退 mechanism）强归一后的 sha1 → 抓「同批换皮」。
+    - sig_core：`路线|动词|对象|代价` 的 sha1，**不含装置名** → 跨书可比。
+      三词任一缺失 → 空串（新轻卡大多没有 facets，改走文字查重 + 汇总官语义去重）。
+    - sig_text：给人看的签名原文（正文前 120 字，界面证据抽屉用）。
+    """
+    body = str(card.get("body") or card.get("mechanism") or "")
+    exact = hashlib.sha1(norm_text(body).encode("utf-8")).hexdigest() if norm_text(body) else ""
+    facets = card.get("facets") or {}
+    core = ""
+    if all(str(facets.get(k) or "") for k in ("verb", "target", "cost")):
+        raw = "|".join([str(card.get("lane") or ""), str(facets.get("verb") or ""),
+                        str(facets.get("target") or ""), str(facets.get("cost") or "")])
+        core = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return core, exact, body.strip()[:120]
+
+
+def refresh_signature(card: dict) -> dict:
+    """卡片任何字段改过之后必须重算签名（修复回来的卡尤其如此）。"""
+    core, exact, shown = signature(card)
+    card["sig_core"], card["sig_exact"], card["sig_text"] = core, exact, shown
+    return card
+
+
+def merge_same_batch(cards: list[dict]) -> tuple[list[dict], int]:
+    """同批合并：先按 sig_exact（正文一字不差），再按「标题 + 一句话」近似（≥0.85）。
+
+    2026-11-25 加近似合并：不同模型常用不同说法讲同一件事，精确签名抓不到。
+    保留正文更长的那份；`merged_from` 记所有来源模型；`merged_approx` 标记近似合并。
+    返回 (merged_cards, 被合并掉的条数)。
+    """
+    order: list[str] = []
+    groups: dict[str, dict] = {}
+    dropped = 0
+    for card in cards or []:
+        sig = str(card.get("sig_exact") or "")
+        key = sig or f"_nosig_{len(order)}"
+        if key not in groups:
+            head = dict(card)
+            head["merged_from"] = [card.get("officer_name") or card.get("officer") or ""]
+            head["merged_count"] = 1
+            groups[key] = head
+            order.append(key)
+            continue
+        head = groups[key]
+        dropped += 1
+        _absorb_into(head, card)
+    merged = [groups[k] for k in order]
+
+    kept: list[dict] = []
+    for card in merged:
+        text = norm_text(f"{card.get('title') or ''}{card.get('one_line') or ''}")
+        target = None
+        if text:
+            for head in kept:
+                htext = norm_text(f"{head.get('title') or ''}{head.get('one_line') or ''}")
+                if not htext:
+                    continue
+                sm = difflib.SequenceMatcher(None, text, htext)
+                if sm.quick_ratio() < 0.8:
+                    continue
+                if sm.ratio() >= 0.85:
+                    target = head
+                    break
+        if target is None:
+            kept.append(card)
+            continue
+        dropped += 1
+        target["merged_approx"] = True
+        _absorb_into(target, card)
+    return kept, dropped
+
+
+def _absorb_into(head: dict, card: dict) -> None:
+    """把 card 并进 head：来源合并、正文取更长、error 不洗白、签名重算。"""
+    who = card.get("officer_name") or card.get("officer") or ""
+    if who and who not in head.setdefault("merged_from", []):
+        head["merged_from"].append(who)
+    head["merged_count"] = int(head.get("merged_count") or 1) + int(card.get("merged_count") or 1)
+    if len(str(card.get("body") or "")) > len(str(head.get("body") or "")):
+        for field in ("body", "title", "one_line", "why", "change", "mechanism",
+                      "cost", "tags"):
+            if card.get(field):
+                head[field] = card[field]
+    if not card.get("selectable", 1):
+        head["selectable"] = 0
+    head["issues"] = _merge_issues(head.get("issues"), card.get("issues"))
+    refresh_signature(head)
+
+
+def _merge_issues(a, b) -> list[dict]:
+    out: list[dict] = []
+    seen = set()
+    for item in list(a or []) + list(b or []):
+        if not isinstance(item, dict):
+            continue
+        key = (item.get("code"), item.get("note"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def cluster_by_core(cards: list[dict]) -> list[dict]:
+    """按机制族签名聚类（同族不同文：8 张卡其实只有 4 个方向）。
+
+    返回按首现顺序的组列表：[{"sig_core":..,"label":..,"cards":[...]}]。
+    `sig_core` 为空或组内只有 1 条 → 也各成一组（界面按 len 决定折不折）。
+    """
+    order: list[str] = []
+    groups: dict[str, list[dict]] = {}
+    for card in cards or []:
+        core = str(card.get("sig_core") or "")
+        key = core or f"_solo_{id(card)}"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(card)
+    out = []
+    for key in order:
+        members = groups[key]
+        label = ""
+        if key.startswith("_solo_"):
+            label = ""
+        else:
+            first = members[0]
+            label = facets_text(first.get("facets") or {})
+        out.append({"sig_core": "" if key.startswith("_solo_") else key,
+                    "label": label, "cards": members,
+                    "lane": (members[0].get("lane") or "") if members else ""})
+    return out
+
+
+def cluster_by_tags(cards: list[dict]) -> list[dict]:
+    """兜底分组：按标签归族；没标签的按标题 + 一句话相似度（≥0.7）并入。
+
+    汇总官没跑/失败时用它，保证界面仍按组展示。返回结构与 `cluster_by_core` 一致。
+    """
+    groups: list[dict] = []
+    by_tag: dict[str, dict] = {}
+    for card in cards or []:
+        tags = [str(t) for t in (card.get("tags") or []) if str(t).strip()]
+        target = None
+        for t in tags:
+            target = by_tag.get(norm_text(t))
+            if target is not None:
+                break
+        if target is None:
+            mine = norm_text(f"{card.get('title') or ''}{card.get('one_line') or ''}")
+            for g in groups:
+                head = g["cards"][0]
+                other = norm_text(f"{head.get('title') or ''}{head.get('one_line') or ''}")
+                if not mine or not other:
+                    continue
+                if mine in other or other in mine:
+                    target = g
+                    break
+                sm = difflib.SequenceMatcher(None, mine, other)
+                if sm.quick_ratio() >= 0.7 and sm.ratio() >= 0.7:
+                    target = g
+                    break
+        if target is None:
+            target = {"sig_core": "", "label": "", "cards": []}
+            groups.append(target)
+        target["cards"].append(card)
+        for t in tags:
+            by_tag.setdefault(norm_text(t), target)
+        if tags and not target["label"]:
+            target["label"] = "#" + tags[0]
+    return groups
+
+
+# =====================================================================
+# 历史库：查重（带性能护栏）与事前避重
+# =====================================================================
+
+def _json_list(raw) -> list:
+    try:
+        val = json.loads(raw or "[]")
+        return val if isinstance(val, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def history_hits(cards: list[dict], gstore, project_uuid: str = "",
+                 *, limit: int = 500, ratio: float = 0.70,
+                 prefilter: float = 0.6, top: int = 3) -> dict:
+    """跨书历史命中。返回 {卡下标: 证据 dict}，证据由页面固化进 idea_items.history_json。
+
+    两层判据：
+    1. **同机制族**（sig_core 相同）：`use_count` 按**该族所有卡累加**（同族多卡要
+       求和，不是取一条），并给出最近一次用的书名。
+    2. **文字相似**：取最近 `limit` 条，先 `quick_ratio()`（线性，便宜）预筛
+       ≥`prefilter`，再算精确 `ratio()` ≥`ratio`。**先粗筛再精算是硬要求**：
+       500 条 × 12 张卡全量 ratio() 是平方级，会把界面卡住好几秒。
+       2026-11-25 去掉「同路线才比」限制：新轻卡多数没有 lane，同路线过滤等于不查重。
+
+    措辞红线：只产出「签名相同 / 文字相似 X% / 用过 N 次」这种相对陈述。
+    """
+    rows = []
+    try:
+        rows = gstore.idea_cards_list(kind="idea", limit=limit, dedup_only=True)
+    except Exception:
+        rows = []
+    prepared = []
+    for r in rows:
+        try:
+            card_json = json.loads(r.get("card_json") or "{}")
+        except (TypeError, ValueError):
+            card_json = {}
+        body = str(card_json.get("body") or card_json.get("mechanism") or r.get("sig_text") or "")
+        prepared.append((r, norm_text(body)))
+
+    out: dict[int, dict] = {}
+    for idx, card in enumerate(cards or []):
+        core = str(card.get("sig_core") or "")
+        core_rows = [r for r in rows if core and r.get("sig_core") == core]
+        core_use = sum(int(r.get("use_count") or 0) for r in core_rows)
+        last = None
+        if core_rows:
+            newest = max(core_rows, key=lambda r: (str(r.get("last_used_at") or ""), int(r.get("id") or 0)))
+            log = _json_list(newest.get("use_log"))
+            last = {
+                "card_id": int(newest.get("id") or 0),
+                "title": newest.get("title") or "",
+                "project": (log[-1] or {}).get("title") if log else (newest.get("source_project_title") or ""),
+                "at": newest.get("last_used_at") or "",
+            }
+        mine = norm_text(card.get("body") or card.get("mechanism") or "")
+        hits: list[dict] = []
+        if mine:
+            for row, other in prepared:
+                if not other:
+                    continue
+                sm = difflib.SequenceMatcher(None, mine, other)
+                if sm.quick_ratio() < prefilter:
+                    continue          # 线性预筛：500 条 × 12 张卡全量 ratio() 会卡住界面
+                score = sm.ratio()
+                if score < ratio:
+                    continue
+                hits.append({
+                    "card_id": int(row.get("id") or 0),
+                    "title": row.get("title") or "",
+                    "one_line": row.get("one_line") or "",
+                    "ratio": round(score, 3),
+                    "use_count": int(row.get("use_count") or 0),
+                    "same_project": bool(project_uuid and row.get("source_project_uuid") == project_uuid),
+                    "project": row.get("source_project_title") or "",
+                })
+        hits.sort(key=lambda h: (-h["ratio"], -h["use_count"]))
+        hits = hits[:top]
+        same_project = any(h["same_project"] for h in hits) or any(
+            r.get("source_project_uuid") == project_uuid and project_uuid and r.get("sig_core") == core
+            for r in core_rows)
+        if not core_use and not hits:
+            continue
+        out[idx] = {
+            "core_use": core_use,
+            "core_last": last,
+            "text_hits": hits,
+            "same_project": bool(same_project),
+        }
+    return out
+
+
+def avoid_lines(gstore, limit: int = 20) -> list[str]:
+    """事前避重素材：用过次数最多 + 最近用过的历史点子，塞进每位官的禁令段。
+
+    为什么事前塞而不是事后报警：事后查重是「先花钱造一堆用过的点子，再告诉你用过」，
+    同样一次调用，事前约束产出的东西明显更新。
+    """
+    try:
+        rows = gstore.idea_cards_list(kind="idea", limit=800, dedup_only=True)
+    except Exception:
+        return []
+    rows = [r for r in rows if int(r.get("use_count") or 0) > 0]
+    # 两次稳定排序：先时间新→旧，再次数多→少（次数是主序，同次数时新的在前）
+    rows.sort(key=lambda r: str(r.get("last_used_at") or ""), reverse=True)
+    rows.sort(key=lambda r: -int(r.get("use_count") or 0))
+    rows = rows[:max(1, int(limit))]
+    lines = []
+    for r in rows:
+        desc = str(r.get("one_line") or r.get("title") or r.get("sig_text") or "")
+        desc = re.sub(r"\s+", " ", desc).strip()[:60]
+        book = str(r.get("source_project_title") or "").strip()
+        prefix = f"《{book}》" if book else "（旧项目）"
+        lines.append(f"· {prefix}用过 {int(r.get('use_count') or 0)} 次：{desc}")
+    return lines
+
+
+def project_avoid_lines(gstore, project_uuid: str, *, exclude_batch_id: int = 0,
+                        limit: int = 80) -> list[str]:
+    """本书以前批次提过的点子（跨批避重）：换一批时不再重提。
+
+    只列标题——本批提案要的是「这个方向提过了」，不需要全文。
+    """
+    if not project_uuid:
+        return []
+    try:
+        rows = gstore.idea_items_by_project(project_uuid,
+                                            exclude_batch_id=exclude_batch_id,
+                                            limit=max(1, int(limit)))
+    except Exception:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for r in rows or []:
+        title = str(r.get("title") or "").strip()
+        if not title:
+            try:
+                card = json.loads(r.get("card_json") or "{}")
+            except (TypeError, ValueError):
+                card = {}
+            title = str(card.get("title") or "").strip()
+        key = norm_text(title)
+        if not title or key in seen:
+            continue
+        seen.add(key)
+        out.append("· " + title[:40])
+    return out
+
+
+def liked_lines(gstore, project_uuid: str = "", n: int = 4) -> list[str]:
+    """作者口味参照：最近吸收过的几条点子（先本书，再别的书）。
+
+    只当「具体程度与胆量」的样例；模板里明确写了内容不许沿用。
+    """
+    try:
+        rows = gstore.idea_cards_list(kind="idea", limit=300, dedup_only=True)
+    except Exception:
+        return []
+    rows = [r for r in rows if int(r.get("use_count") or 0) > 0]
+    rows.sort(key=lambda r: str(r.get("last_used_at") or ""), reverse=True)
+
+    def line(row):
+        try:
+            card = json.loads(row.get("card_json") or "{}")
+        except (TypeError, ValueError):
+            card = {}
+        desc = str(card.get("one_line") or card.get("title")
+                   or row.get("one_line") or row.get("title") or "")
+        desc = re.sub(r"\s+", " ", desc).strip()[:80]
+        book = str(row.get("source_project_title") or "").strip()
+        if not desc:
+            return ""
+        return f"· 《{book}》吸收过：{desc}" if book else f"· 吸收过：{desc}"
+
+    same = [r for r in rows if project_uuid and r.get("source_project_uuid") == project_uuid]
+    other = [r for r in rows if not (project_uuid and r.get("source_project_uuid") == project_uuid)]
+    picked = (same + other)[:max(0, int(n))]
+    return [ln for ln in (line(r) for r in picked) if ln]
+
+
+# =====================================================================
+# 上下文适配（逐官不同模型的核心）
+# =====================================================================
+
+def estimate_tokens(text: str, ratio: float = DEFAULT_TOKEN_RATIO) -> int:
+    """与 `api.estimate_tokens` 同口径（字符 × 系数）。不 import api，避免拖 requests。"""
+    if not text:
+        return 0
+    return max(1, int(len(text) * ratio))
+
+
+def context_budget(profile: dict, reserve_ratio: float = DEFAULT_RESERVE_RATIO) -> int:
+    """可用上下文 token。**与 `Assembler.context_budget` 逐字同口径**（测试会断言）。
+
+    `context_length` 默认 1000000 多半是「没填」，不能信——所以 auto 模式还要叠
+    一条硬顶（见 `fit_base`），不然会把 20 万字底稿整个贴给一个实际只有 8k 上下文的渠道。
+    """
+    ctx = int((profile or {}).get("context_length") or DEFAULT_CONTEXT_LENGTH)
+    return max(4000, int(ctx * float(reserve_ratio)))
+
+
+def _overview_head(overview: str) -> str:
+    """overview 里若还挂着分卷小节（## 整体层 后面直接跟 ### 分卷N），只留前面的整体层。
+
+    解析器把「整体层」H2 段一直取到文末，所以 `overview` 常包含全部卷；再逐卷摘要
+    就会把每卷正文贴两遍（费钱、也把摘要撑满）。
+    """
+    text = (overview or "").strip()
+    m = re.search(r"(?m)^\s*(?:#{2,3}\s*|■\s*)分卷", text)
+    return text[:m.start()].strip() if m else text
+
+
+def digest_base(base: str, per_volume: int = 600) -> str:
+    """底稿摘要：整体层全文 + 每卷「卷名 + 前 N 字」。
+
+    提案只需要结构，不需要逐字底稿；摘要投喂省钱且明显降低「装不下」的概率。
+    """
+    text = (base or "").strip()
+    if not text:
+        return ""
+    try:
+        from .pipeline import Pipeline
+        parsed = Pipeline.parse_synopsis_volumes(text)
+    except Exception:
+        return text[:per_volume * 3]
+    overview = _overview_head(parsed.get("overview") or "")
+    volumes = parsed.get("volumes") or []
+    if not volumes:
+        return text[:per_volume * 3]
+    parts = []
+    if overview:
+        parts.append("## 整体层\n" + overview)
+    for v in volumes:
+        body = (v.get("content") or "").strip()
+        head = body[:per_volume]
+        tail = "…" if len(body) > per_volume else ""
+        parts.append(f"## 分卷{v.get('index')}：{v.get('title') or ''}\n{head}{tail}")
+    return "\n\n".join(parts)
+
+
+def fit_base(base: str, profile: dict, *, overhead_tokens: int = 1500,
+             mode: str = "auto", reserve_ratio: float = DEFAULT_RESERVE_RATIO,
+             token_ratio: float = DEFAULT_TOKEN_RATIO, out_reserve: int = 2000,
+             hard_cap: int = 24000) -> dict:
+    """按该官自己的档案决定投喂全文/摘要/禁用。
+
+    为什么必须逐官算：`build_bare` 的模块（破甲/任务指令/完成标志）全是 critical，
+    `_finalize` 一个都不裁 → 底稿大了不是被裁剪，是**请求直接失败**。所以「装不下」
+    必须在开跑前判掉，而不是等渠道返回 400。
+
+    返回 {"mode":"full"/"digest"/"disabled", "text":..., "chars":n, "reason":...}。
+    """
+    text = (base or "").strip()
+    if not text:
+        return {"mode": "disabled", "text": "", "chars": 0, "reason": "底稿为空"}
+    budget = context_budget(profile, reserve_ratio)
+    avail_tok = budget - int(overhead_tokens) - int(out_reserve)
+    avail_chars = int(avail_tok / max(0.1, float(token_ratio))) if avail_tok > 0 else 0
+    mode = str(mode or "auto").lower()
+    if mode not in ("auto", "full", "digest"):
+        mode = "auto"
+
+    if mode == "full":
+        if estimate_tokens(text, token_ratio) > budget * 0.8:
+            return {"mode": "disabled", "text": "", "chars": 0,
+                    "reason": f"上下文 {budget} token 装不下全文（{len(text)} 字），"
+                              f"请改「自动」或换大上下文模型"}
+        return {"mode": "full", "text": text, "chars": len(text), "reason": ""}
+
+    if mode == "digest":
+        digest = digest_base(text)
+        if avail_chars <= 0 or estimate_tokens(digest, token_ratio) > max(1000, avail_tok):
+            return {"mode": "disabled", "text": "", "chars": 0,
+                    "reason": f"上下文太小（{budget} token），装不下底稿摘要"}
+        return {"mode": "digest", "text": digest, "chars": len(digest), "reason": ""}
+
+    # auto：够就全文，不够就摘要；摘要也装不下才禁用
+    if len(text) <= min(int(hard_cap), avail_chars) and avail_chars > 0:
+        return {"mode": "full", "text": text, "chars": len(text), "reason": ""}
+    digest = digest_base(text)
+    if avail_chars <= 0 or estimate_tokens(digest, token_ratio) > max(1000, avail_tok):
+        return {"mode": "disabled", "text": "", "chars": 0,
+                "reason": f"上下文太小（{budget} token），装不下底稿摘要"}
+    return {"mode": "digest", "text": digest, "chars": len(digest), "reason": ""}
+
+
+def focus_base(base: str, volume_no: int) -> str:
+    """聚焦某一卷时的底稿：整体层全文 + 该卷全文 + 其余卷各留一行。
+
+    为什么不全塞：其余卷只需要卷名做衔接参照，全文白烧 token、还分散注意力。
+    """
+    text = (base or "").strip()
+    n = int(volume_no or 0)
+    if not text or n <= 0:
+        return text
+    pb = parse_base(text)
+    volumes = pb.get("volumes") or []
+    if not volumes:
+        return text
+    parts = []
+    overview = _overview_head(pb.get("overview") or "")
+    if overview:
+        parts.append("## 整体层\n" + overview)
+    for v in volumes:
+        idx = int(v.get("index") or 0)
+        title = str(v.get("title") or "")
+        body = str(v.get("content") or "").strip()
+        if idx == n:
+            parts.append(f"### 分卷{idx}：{title}\n{body}")
+        else:
+            parts.append(f"### 分卷{idx}：{title}\n（本次不聚焦，保持原样；只列卷名供衔接参考）")
+    return "\n\n".join(parts)
+
+
+# =====================================================================
+# 成本预估（逐官明细 + 分币种，不同档案币种绝不混算）
+# =====================================================================
+
+def estimate_run(officers: list[dict], base: str, profiles: dict, *,
+                 overhead_chars: int = 1200, mode: str = "auto",
+                 reserve_ratio: float = DEFAULT_RESERVE_RATIO,
+                 token_ratio: float = DEFAULT_TOKEN_RATIO,
+                 out_tokens_per_card: int = 700, out_tokens_fixed: int = 300,
+                 digest_profile: dict | None = None, digest_in_chars: int = 24000,
+                 digest_out_tokens: int = 800,
+                 spot_profile: dict | None = None, spot_in_chars: int = 16000,
+                 spot_out_tokens: int = 1500) -> dict:
+    """开跑前报账：「N 次调用 · X 万字 · 约 ¥0.42」。
+
+    profiles：{profile_id: 档案 dict}。缺失档案的官按 disabled 记（不算钱）。
+    成本按档案的 `currency` 分组累加——一边人民币一边美元，直接相加没有意义。
+    `spot_profile`（找坑模型）单独记一条 `officer_id="_spots"`：它只跑一次，
+    但确实是一次调用，报账里必须算进去（每波多 1 次，约 +20%）。
+    """
+    items = []
+    by_currency: dict[str, float] = {}
+    calls = 0
+    total_chars = 0
+    for off in officers or []:
+        pid = int(off.get("profile_id") or 0)
+        prof = (profiles or {}).get(pid) or {}
+        count = int(off.get("count") or 1)
+        entry = {"officer_id": off.get("id") or "", "officer_name": off.get("name") or "",
+                 "profile_id": pid, "profile_name": prof.get("name") or off.get("profile_name") or "",
+                 "currency": prof.get("currency") or "元",
+                 "count": count, "disabled": False, "reason": "",
+                 "fed_chars": 0, "fed_mode": "", "in_tokens": 0, "out_tokens": 0, "cost": 0.0}
+        if not pid or not prof:
+            entry["disabled"] = True
+            entry["reason"] = "未选模型或档案已删除"
+            items.append(entry)
+            continue
+        fit = fit_base(base, prof, overhead_tokens=estimate_tokens("x" * overhead_chars, token_ratio),
+                       mode=mode, reserve_ratio=reserve_ratio, token_ratio=token_ratio)
+        if fit["mode"] == "disabled":
+            entry["disabled"] = True
+            entry["reason"] = fit["reason"]
+            items.append(entry)
+            continue
+        in_tok = estimate_tokens("x" * (fit["chars"] + overhead_chars), token_ratio)
+        out_tok = count * out_tokens_per_card + out_tokens_fixed
+        cost = (in_tok / 1e6 * float(prof.get("input_price") or 0)
+                + out_tok / 1e6 * float(prof.get("output_price") or 0))
+        entry.update({"fed_chars": fit["chars"], "fed_mode": fit["mode"],
+                      "in_tokens": in_tok, "out_tokens": out_tok, "cost": round(cost, 4)})
+        by_currency[entry["currency"]] = round(
+            by_currency.get(entry["currency"], 0.0) + cost, 4)
+        calls += 1
+        total_chars += fit["chars"]
+        items.append(entry)
+    if spot_profile:
+        prof = spot_profile
+        in_tok = estimate_tokens("x" * max(1000, int(spot_in_chars)), token_ratio)
+        out_tok = max(100, int(spot_out_tokens))
+        cost = (in_tok / 1e6 * float(prof.get("input_price") or 0)
+                + out_tok / 1e6 * float(prof.get("output_price") or 0))
+        cur = str(prof.get("currency") or "元")
+        items.append({"officer_id": "_spots", "officer_name": "找坑",
+                      "profile_id": int(prof.get("id") or 0),
+                      "profile_name": prof.get("name") or "",
+                      "currency": cur, "count": 0, "disabled": False, "reason": "",
+                      "fed_chars": int(spot_in_chars), "fed_mode": "full",
+                      "in_tokens": in_tok, "out_tokens": out_tok,
+                      "cost": round(cost, 4)})
+        by_currency[cur] = round(by_currency.get(cur, 0.0) + cost, 4)
+        calls += 1
+    if digest_profile:
+        prof = digest_profile
+        in_tok = estimate_tokens("x" * max(1000, int(digest_in_chars)), token_ratio)
+        out_tok = max(100, int(digest_out_tokens))
+        cost = (in_tok / 1e6 * float(prof.get("input_price") or 0)
+                + out_tok / 1e6 * float(prof.get("output_price") or 0))
+        cur = str(prof.get("currency") or "元")
+        items.append({"officer_id": "_digest", "officer_name": "汇总官",
+                      "profile_id": int(prof.get("id") or 0),
+                      "profile_name": prof.get("name") or "",
+                      "currency": cur, "count": 0, "disabled": False, "reason": "",
+                      "fed_chars": int(digest_in_chars), "fed_mode": "digest",
+                      "in_tokens": in_tok, "out_tokens": out_tok,
+                      "cost": round(cost, 4)})
+        by_currency[cur] = round(by_currency.get(cur, 0.0) + cost, 4)
+        calls += 1
+    return {"items": items, "by_currency": by_currency, "calls": calls,
+            "total_chars": total_chars}
+
+
+def fmt_cost(by_currency: dict) -> str:
+    """「约 ¥0.42 ｜ $0.03」；全 0 时给「约 0」。"""
+    if not by_currency:
+        return "约 0"
+    parts = []
+    for cur, val in by_currency.items():
+        symbol = "¥" if cur in ("元", "CNY", "RMB", "¥") else ("$" if cur in ("$", "USD", "美元") else "")
+        parts.append(f"{symbol}{val:.2f}" if symbol else f"{val:.2f} {cur}")
+    return "约 " + " ｜ ".join(parts)
+
+
+# =====================================================================
+# 提示词渲染
+# =====================================================================
+
+def render_spots_task(store, *, base: str, goal: str = "") -> str:
+    """找坑任务（独立一次调用）。`{goal}` 是作者手写的「想挖什么」原文。"""
+    from . import task_templates as tt
+    return tt.render("synopsis_ideas_spots", store,
+                     base=(base or "").strip() or "（未提供底稿）",
+                     goal=str(goal or "").strip() or "（作者没有指定：全部由你诊断）")
+
+
+PER_PIT_HARD_MAX = 6      # 单个坑最多几个填法（方向最多 6 个，再多就是同义换词）
+
+
+def plan_pit_counts(pits, total, per_pit: int = 3, off_pit_max: int = 2) -> dict:
+    """把「每路条数上限」按坑分配。
+
+    规则（设计文档 §5.2.1）：
+    - 先给每个坑 `per_pit` 条（默认 3）；
+    - 坑数 × per_pit 超过上限时降到 2 条；还不够就每个坑 1 条，剩下的按勾选
+      顺序轮转补（先补前面的坑，每坑最多 6 条 = 方向数上限）；
+    - 还有名额才给坑外点子，每路最多 `off_pit_max` 条；
+    - **没有勾选任何坑**（跳过找坑）时不限制坑外条数——那就是原来的放开提。
+
+    返回 `{"counts": {"P1": 3, ...}, "off_pit": 2, "cards": 10, "per_pit": 3,
+    "total": 10, "short": bool, "note": ""}`。`cards` 是**实际要出的条数**：
+    模板的 `{count}` 用它——否则模型会为了凑满 10 条自己往坑外加戏。
+    """
+    pits = [p for p in (pits or []) if p]
+    total = max(0, int(total or 0))
+    per = int(per_pit or 3)
+    if per not in (2, 3, 5):
+        per = 3
+    order = [str(p.get("id") or f"P{i}") for i, p in enumerate(pits, 1)]
+    counts = {pid: 0 for pid in order}
+    out = {"counts": counts, "off_pit": 0, "cards": 0, "per_pit": per,
+           "total": total, "short": False, "note": ""}
+    if total <= 0:
+        return out
+    if not order:
+        out["off_pit"] = total
+        out["cards"] = total
+        out["note"] = "没勾选坑：按放开提"
+        return out
+    n = len(order)
+    if n > total:
+        for pid in order[:total]:
+            counts[pid] = 1
+        out["short"] = True
+        out["cards"] = total
+        out["note"] = f"条数只够挖前 {total} 个坑，其余这波先跳过"
+        return out
+    give = min(per, total // n)
+    for pid in order:
+        counts[pid] = give
+    remaining = total - give * n
+    off = min(remaining, max(0, int(off_pit_max or 0)))
+    remaining -= off
+    i = 0
+    while remaining > 0 and i < n * 40:
+        pid = order[i % n]
+        if counts[pid] < PER_PIT_HARD_MAX:
+            counts[pid] += 1
+            remaining -= 1
+        i += 1
+    out["off_pit"] = off                      # 名额不够时宁可少出，也不硬塞坑外
+    out["cards"] = sum(counts.values()) + off
+    if give < per:
+        out["note"] = f"条数有限：每个坑先给 {give} 条"
+    return out
+
+
+def render_pits_block(pits, plan: dict | None = None) -> str:
+    """坑清单 → 提案任务的 `{pits}` 块（每个坑写清 6 项 + 这波给几条）。"""
+    pits = [p for p in (pits or []) if p]
+    if not pits:
+        return ("（作者这次没有勾选坑：按上面五条硬规矩放开提，"
+                "优先把底稿里只有结论的地方写具体）")
+    counts = (plan or {}).get("counts") or {}
+    blocks: list[str] = []
+    for pit in pits:
+        pid = str(pit.get("id") or "")
+        head = f"{pid} {pit.get('kind') or '薄'} · {pit.get('title') or ''}"
+        scope = str(pit.get("scope") or "").strip()
+        n = int(counts.get(pid) or 0)
+        tail = f"（落点：{scope}）" if scope else ""
+        tail += f" → 这个坑给 {n} 条" if n else " → 这波跳过这个坑"
+        lines = [head + tail]
+        if pit.get("anchor"):
+            lines.append(f"  底稿原句：{pit['anchor']}")
+        if pit.get("lack"):
+            label = "哪里站不住" if pit.get("kind") == "理" else "现在缺什么"
+            lines.append(f"  {label}：{pit['lack']}")
+        if pit.get("effect"):
+            lines.append(f"  读者会失去什么：{pit['effect']}")
+        dirs = [str(d) for d in (pit.get("dirs") or []) if str(d).strip()]
+        if dirs:
+            lines.append("  方向：" + " / ".join(dirs))
+        blocks.append("\n".join(lines))
+    off = int((plan or {}).get("off_pit") or 0)
+    if off:
+        blocks.append(f"【坑外点子】最多 {off} 条，pit 写 0；同样要过五条硬规矩。")
+    return "\n\n".join(blocks)
+
+
+def render_officer_task(store, officer: dict, *, base: str, avoid=None, prior="",
+                        liked=None, forbid="", count: int = 0,
+                        goal="", focus="", pits="") -> str:
+    """渲染一路提案任务（2026-11-26：改成「对着坑填」，不再写路线辖区）。
+
+    **护栏**：老板自定义模板漏写 `{base}` / `{prior}` / `{avoid}` / `{pits}` 时，
+    对应内容会被整个丢掉（模型看不到底稿、看不到坑、等于回到「撒点子」）。
+    渲染后若这些内容不在结果里，就用内置默认模板重渲一次——宁可无视自定义，
+    也不能让护栏失效。
+    """
+    from . import task_templates as tt
+    cnt = int(count or officer.get("count") or 10)
+    pits_text = str(pits or "").strip()
+    params = {
+        "goal": str(goal or "").strip() or "（未指定：按你的判断，放开提）",
+        "focus": str(focus or "").strip() or "全书（不改卷数）",
+        "liked": "\n".join(liked) if liked else "（暂无）",
+        "prior": str(prior or "").strip() or "（暂无）",
+        "base": base or "",
+        "pits": pits_text or "（作者没有勾选坑：按五条硬规矩放开提）",
+        "avoid": "\n".join(avoid) if avoid else "（暂无）",
+        "count": str(cnt),
+        "schema": SCHEMA_EXAMPLE,
+        "forbid": str(forbid or "（无）"),
+    }
+    key = "synopsis_ideas"
+    text = tt.render(key, store, **params)
+    need_base = bool(base) and base not in text
+    need_prior = params["prior"] != "（暂无）" and params["prior"] not in text
+    need_avoid = params["avoid"] != "（暂无）" and params["avoid"] not in text
+    # 坑护栏：只判「有坑却没出现在报文里」——没坑时那句占位说明本来就不必出现
+    need_pits = bool(pits_text) and pits_text[:40] not in text
+    if need_base or need_prior or need_avoid or need_pits:
+        builtin = tt.TEMPLATES.get(key, "")
+        if builtin:
+            text = tt.fill_placeholders(builtin, **params)
+    return text
+
+
+def render_prior(cards, mode="parallel", profile=None, gap="", *,
+                 budget_chars: int = 24000) -> str:
+    """本批已经提过的点子（给下一路 / 下一波看）。
+
+    - 各想各的：只给「标题——一句话」（清单式，省 token，重点是别重复）；
+    - 接力想：给全文（后一路要能接着往下挖）；超预算时先保全文、其余只留标题；
+    - gap：上一波汇总官指出的缺口，放在最前面要求优先补。
+    返回 "" 表示本批还没有产出、也没有缺口。
+    """
+    cards = [c for c in (cards or []) if c]
+    head = ""
+    if gap:
+        head = "【上一波汇总官指出的缺口（优先补）】\n" + str(gap).strip()
+    if not cards:
+        return head
+    if profile:
+        budget_chars = max(4000, min(int(budget_chars),
+                                     int(context_budget(profile) * 0.3 / DEFAULT_TOKEN_RATIO)))
+    if mode == "serial":
+        # 只把**上一位模型**的点子给全文：贴着老板说的「得到上一个的上下文继续想」；
+        # 更早的只列标题——全贴会占满注意力，模型反而从开头复述（2026-11-25 顾问评审）。
+        last_id = str(cards[-1].get("officer_id") or "")
+        full, rest, used = [], [], 0
+        for i, c in enumerate(cards, 1):
+            title = str(c.get("title") or "").strip()
+            body = str(c.get("body") or c.get("mechanism") or "").strip()
+            same = (str(c.get("officer_id") or "") == last_id) if last_id else True
+            block = f"{i}. {title}\n{body}"
+            if same and used + len(block) <= budget_chars:
+                full.append(block)
+                used += len(block)
+            else:
+                rest.append(f"{i}. {title}")
+        parts = []
+        if full:
+            parts.append("【上一位模型刚提的（接着往下挖，别复述）】\n" + "\n\n".join(full))
+        if rest:
+            parts.append("【更早提过的（只列标题，别重复）】\n" + "\n".join(rest))
+        body_text = "\n\n".join(p for p in parts if p)
+    else:
+        lines = []
+        for i, c in enumerate(cards, 1):
+            title = str(c.get("title") or "").strip()
+            desc = re.sub(r"\s+", " ", str(c.get("one_line") or c.get("body") or "")).strip()[:60]
+            lines.append(f"{i}. {title}——{desc}")
+        body_text = "\n".join(lines)
+        if len(body_text) > budget_chars:
+            body_text = body_text[:budget_chars].rstrip() + "\n…（后面还有，未列出）"
+    return (head + "\n\n" + body_text).strip() if head else body_text
+
+
+def render_repair_task(store, bad_cards: list[dict], *, base: str = "",
+                       forbid: str = "", max_cards: int = 12,
+                       max_chars: int = 8000) -> str:
+    """批量修复：把不合格的卡合成**一次**调用修回来。
+
+    超过 `max_cards` 张或 `max_chars` 字只修前面那一批（剩下的保留 error 与原文，
+    绝不静默丢弃）。
+    """
+    from . import task_templates as tt
+    picked = []
+    used = 0
+    for card in bad_cards or []:
+        blob = json.dumps(_public_card(card), ensure_ascii=False)
+        if len(picked) >= max_cards or (used + len(blob) > max_chars and picked):
+            break
+        picked.append(blob)
+        used += len(blob)
+    payload = "[\n  " + ",\n  ".join(picked) + "\n]"
+    return tt.render("synopsis_ideas_repair", store,
+                     cards=payload, schema=SCHEMA_EXAMPLE,
+                     forbid=str(forbid or "（无）"), base=(base or "（未提供）")[:4000])
+
+
+def render_digest_task(store, cards, *, goal="", base="", picks=8, spots=None) -> str:
+    """汇总官任务：给编号清单（带坑号/方向/自报类型），要求逐行输出（截断不丢已判行）。
+
+    2026-11-26 起按坑收口：清单每行前面标出坑号与方向，汇总官才能「每个坑最多挑
+    3 条」并把「疑似加线」的卡用 X 行挑出来。
+    """
+    from . import task_templates as tt
+    spots = normalize_spots(spots) if spots else {"core": "", "keep": "", "pits": []}
+    lines = []
+    for i, c in enumerate(cards or [], 1):
+        title = str(c.get("title") or "").strip()
+        body = re.sub(r"\s+", " ", str(c.get("body") or c.get("mechanism") or "")).strip()[:400]
+        meta = "/".join(x for x in (str(c.get("level") or ""), str(c.get("scope") or "")) if x)
+        pit = str(c.get("pit") or "").strip()
+        # 旧卡（没有坑号/方向/类型）保持原来的「序号. 标题」样式，别给清单加噪音
+        pit_part = ""
+        if pit or c.get("dir") or c.get("kind"):
+            pit_part = (pit or "未分坑") + (f"/{c.get('dir')}" if c.get("dir") else "")
+            if c.get("kind"):
+                pit_part += f"/{c['kind']}"
+            pit_part += " "
+        head = f"{i}. {pit_part}{title}"
+        lines.append(f"{head}（{meta}）｜{body}" if meta else f"{head}｜{body}")
+    goal_text = str(goal or "").strip() or "（未指定）"
+    if spots.get("core"):
+        goal_text += f"\n本书核心：{spots['core']}"
+    if spots.get("keep"):
+        goal_text += f"\n不能动：{spots['keep']}"
+    return tt.render("synopsis_ideas_digest", store,
+                     goal=goal_text,
+                     base=(digest_base(base, 400) if base else "（未提供）")[:6000],
+                     cards="\n".join(lines) or "（没有点子）",
+                     picks=str(max(0, int(picks or 0))))
+
+
+def _valid_idx(idx: int, count: int) -> bool:
+    return idx >= 0 and (count <= 0 or idx < count)
+
+
+def _digest_idx_list(raw) -> list[int]:
+    """「3」「2,4」「3-5」「2、4 至 6」→ 0-based 下标列表（空/认不出 → []）。"""
+    s = re.sub(r"\s*([-~至])\s*", r"\1", str(raw or ""))
+    out: list[int] = []
+    for part in re.split(r"[、,，\s]+", s):
+        m = re.match(r"^#?(\d+)(?:[-~](\d+))?$", part.strip())
+        if not m:
+            continue
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        for k in range(a, b + 1):
+            out.append(k - 1)
+    return out
+
+
+def parse_digest(text: str, card_count: int = 0) -> dict:
+    """解析汇总官的逐行输出。**永不抛异常**；认不出任何行 → error。
+
+    格式（全/半角分隔符都认，Markdown 装饰自动剥）：
+      # 坑号·组名｜一句总结
+      G 编号｜坑号·组名
+      M 被并编号｜并入编号｜原因
+      R 编号｜理由
+      X 编号｜疑似加线：哪一问没过
+      ! 坑号：缺口一句话
+      @ 总评：一句话
+    编号越界/重复一律忽略；输出被截断时，前面已判的行照常可用。
+    """
+    out = {"groups": [], "picks": [], "merged": [], "flagged": [], "gap": "",
+           "summary": "", "error": "", "raw": text or ""}
+    group_names: dict[str, dict] = {}
+    for raw in (text or "").splitlines():
+        line = raw.strip().lstrip("-*· ").strip().replace("｜", "|")
+        if not line:
+            continue
+        if line.startswith("#"):
+            body = line.lstrip("#").strip()
+            if not body:
+                continue
+            parts = [p.strip() for p in body.split("|")]
+            name = parts[0]
+            if not name:
+                continue
+            g = {"name": name, "summary": parts[1] if len(parts) > 1 else "", "members": []}
+            out["groups"].append(g)
+            group_names.setdefault(norm_text(name), g)
+            continue
+        m = re.match(r"^([GMRX@!])\s*(.*)$", line)
+        if not m:
+            continue
+        tag, body = m.group(1), m.group(2).strip()
+        if tag == "G":
+            parts = [p.strip() for p in body.split("|")]
+            idxs = _digest_idx_list(parts[0] if parts else "")
+            name = parts[1] if len(parts) > 1 else ""
+            g = group_names.get(norm_text(name))
+            if g is None and name:
+                g = {"name": name, "summary": "", "members": []}
+                out["groups"].append(g)
+                group_names[norm_text(name)] = g
+            if g is not None:
+                for idx in idxs:
+                    if _valid_idx(idx, card_count) and idx not in g["members"]:
+                        g["members"].append(idx)
+        elif tag == "M":
+            parts = [p.strip() for p in body.split("|")]
+            if len(parts) < 2:
+                continue
+            srcs, dsts = _digest_idx_list(parts[0]), _digest_idx_list(parts[1])
+            reason = parts[2] if len(parts) > 2 else ""
+            if len(dsts) != 1:
+                continue
+            for src in srcs:
+                if not _valid_idx(src, card_count) or not _valid_idx(dsts[0], card_count):
+                    continue
+                if src == dsts[0]:
+                    continue
+                out["merged"].append({"from": src, "into": dsts[0], "reason": reason})
+        elif tag == "R":
+            parts = [p.strip() for p in body.split("|")]
+            reason = parts[1] if len(parts) > 1 else ""
+            for idx in _digest_idx_list(parts[0] if parts else ""):
+                if _valid_idx(idx, card_count):
+                    out["picks"].append({"idx": idx, "reason": reason})
+        elif tag == "X":
+            # 疑似加线：X 编号｜疑似加线：哪一问没过。认不出的编号直接忽略
+            # （不影响看卡与勾选，这是设计文档 §5.3.4 的要求）。
+            parts = [p.strip() for p in body.split("|")]
+            reason = parts[1] if len(parts) > 1 else ""
+            reason = re.sub(r"^疑似加线\s*[：:]\s*", "", reason).strip() or "疑似加线"
+            for idx in _digest_idx_list(parts[0] if parts else ""):
+                if _valid_idx(idx, card_count):
+                    out["flagged"].append({"idx": idx, "reason": reason})
+        elif tag == "!":
+            out["gap"] = re.sub(r"^缺口\s*[：:]\s*", "", body).strip()
+        elif tag == "@":
+            out["summary"] = re.sub(r"^总评\s*[：:]\s*", "", body).strip()
+    if not (out["groups"] or out["picks"] or out["merged"] or out["flagged"]
+            or out["gap"] or out["summary"]):
+        out["error"] = "汇总输出无法解析"
+    return out
+
+
+def _card_identity(card: dict) -> str:
+    """合并挂靠用的稳定身份：优先条目 id（重建/合并后仍指向同一张卡）。"""
+    iid = card.get("_item_id")
+    if iid:
+        return f"iid:{int(iid)}"
+    sig = str(card.get("sig_exact") or "").strip()
+    return "sig:" + sig if sig else f"k:{card.get('title') or ''}|{card.get('scope') or ''}"
+
+
+# 公开别名：界面挂靠「被合并卡 → 目标卡」时用（不进数据库）
+card_identity = _card_identity
+
+
+def apply_digest(cards: list[dict], digest: dict) -> dict:
+    """把汇总结果贴到卡上（**不删任何一张卡**）。
+
+    - `_group` / `_group_summary`：界面按组展示；
+    - `_pick_reason`：建议先看（置顶 + 理由）；
+    - `_merged_into`：被合并的卡仍保留，挂在目标卡下；勾选态转移到目标；
+    - `_addline` / `_addline_reason`：疑似加线（2026-11-26）——**不进建议先看**，
+      默认不勾；作者仍可手动勾。
+    - 没归组的卡不硬塞，界面按「未归组」展示。
+    """
+    cards = list(cards or [])
+    digest = digest or {}
+    for c in cards:
+        for key in ("_group", "_group_summary", "_pick_reason", "_merged_into",
+                    "_merge_target", "_merge_reason", "_addline", "_addline_reason"):
+            c.pop(key, None)
+    for g in digest.get("groups") or []:
+        for idx in g.get("members") or []:
+            if 0 <= idx < len(cards):
+                cards[idx]["_group"] = g.get("name") or ""
+                cards[idx]["_group_summary"] = g.get("summary") or ""
+    picks = 0
+    for p in digest.get("picks") or []:
+        idx = int(p.get("idx") if isinstance(p, dict) else -1)
+        if 0 <= idx < len(cards):
+            cards[idx]["_pick_reason"] = str(p.get("reason") or "")
+            picks += 1
+    flagged = 0
+    for f in digest.get("flagged") or []:
+        idx = _safe_int(f.get("idx") if isinstance(f, dict) else -1, -1)
+        if not (0 <= idx < len(cards)):
+            continue
+        cards[idx]["_addline"] = 1
+        cards[idx]["_addline_reason"] = str(f.get("reason") or "疑似加线")
+        cards[idx].pop("_pick_reason", None)      # 三问没过 → 不进建议先看
+        flagged += 1
+    merged = 0
+    for m in digest.get("merged") or []:
+        src, dst = _safe_int(m.get("from"), -1), _safe_int(m.get("into"), -1)
+        if not (0 <= src < len(cards) and 0 <= dst < len(cards)) or src == dst:
+            continue
+        cards[src]["_merged_into"] = dst
+        cards[src]["_merge_target"] = _card_identity(cards[dst])
+        cards[src]["_merge_reason"] = str(m.get("reason") or "")
+        if cards[src].get("_checked") and not cards[dst].get("_checked"):
+            cards[dst]["_checked"] = True
+        merged += 1
+    return {"groups": len(digest.get("groups") or []), "picks": max(0, picks),
+            "merged": merged, "flagged": flagged,
+            "gap": str(digest.get("gap") or ""),
+            "summary": str(digest.get("summary") or "")}
+
+
+def _public_card(card: dict) -> dict:
+    """卡片对模型/历史库可见的字段（去掉 issues/sig 这类程序字段）。
+
+    **2026-11-26 起必须含 pit/dir/gain/kind**：`card_json` 就是靠这个函数落库的，
+    漏一个字段 = 重进页面后坑号丢失（分组与逐坑验收都会失效）。
+    """
+    return {k: card.get(k) for k in
+            ("title", "body", "one_line", "why", "change", "mechanism", "cost",
+             "lane", "scope", "relation", "device", "facets", "tags", "level",
+             "pit", "dir", "gain", "kind")}
+
+
+# 公开别名：UI 层要写 card_json，不该去碰下划线开头的函数
+public_card = _public_card
+
+
+# 每类坑的写法指令（2026-11-26）：吸收时贴在每组前面，模型照着写就不用猜。
+PIT_WRITING_HINTS = {
+    "薄": ("把选中的填法按递进（第一次到最后一次）展开写进这一段；至少 3 步；"
+           "每步写清手段与后果；不改这一段之外的文字。"),
+    "理": "按选中的修法改掉；写明改了哪一句；改完为什么就站得住。",
+    "平": "可以在现有结构内加一条巧线；必须用现有人物；必须在这一段结尾收束回主线。",
+    "你指定": "按作者指定的方向写具体；只用底稿里已有的人物、地点、物件。",
+}
+_UNPITTED_HINT = ("按「深挖优先」处理：把底稿里对应的那一句写具体；"
+                  "不得新增有名有姓的角色，不要另起支线。")
+_OFF_PIT_HINT = ("接入已有情节，用现有人物收束，不另起支线；"
+                 "不得新增有名有姓的角色。")
+
+
+def render_feedback(cards: list[dict], device: str = "", base: str = "",
+                    spots=None) -> str:
+    """把选中的点子渲染成 `synopsis_iter` 的 feedback。
+
+    2026-11-26 起**按坑分组**（设计文档 §5.4.1）：每组前面写清这一类坑该怎么写，
+    薄处坑要求至少 3 步递进。坑外的卡（pit=0）与未分坑的旧卡各成一组，各有写法。
+    `spots` 缺省时退回旧行为（按落点分组）——老批次、老测试不受影响。
+
+    落点为空时把「所有已有段落」都算可动范围——否则模型会以为哪儿都不许碰。
+    """
+    cards = [c for c in (cards or []) if c]
+    if not cards:
+        return ""
+    spots_data = normalize_spots(spots) if spots else {"core": "", "keep": "", "pits": []}
+    pit_map = {str(p.get("id") or ""): p for p in spots_data["pits"]}
+    hints_level = {
+        "总纲": "（总纲级：改设定/规则/结构，写进整体层或对应分卷的设定段）",
+        "情节": "（情节级：写进对应分卷的事件线，说清前因后果与代价）",
+        "素材": "（素材级：登记为该段的可用素材或可写看点即可，不必写进主线事件）",
+    }
+
+    def card_block(n: int, card: dict, pit: dict | None) -> str:
+        level = str(card.get("level") or "总纲")
+        rel = card.get("relation") or ""
+        scope = str(card.get("scope") or (pit or {}).get("scope") or "").strip()
+        lines = [f"{n}. {card.get('title') or ''}"
+                 + (f"（落点：{scope}）" if scope else ""), f"   层级：{level}"
+                 + (f" · {rel}" if rel else "")]
+        if card.get("dir"):
+            lines.append(f"   方向：{card['dir']}")
+        if card.get("kind"):
+            lines.append(f"   填法类型：{card['kind']}")
+        if card.get("gain"):
+            lines.append(f"   效果：{card['gain']}")
+        if card.get("one_line"):
+            lines.append(f"   一句话：{card['one_line']}")
+        if card.get("why"):
+            lines.append(f"   为什么好玩：{card['why']}")
+        body = str(card.get("body") or "").strip()
+        mech = str(card.get("mechanism") or "").strip()
+        if body and (body != mech or not card.get("change")):
+            lines.append(f"   内容：{body}")
+        else:
+            if card.get("change"):
+                lines.append(f"   改了底稿什么：{card['change']}")
+            if mech:
+                lines.append(f"   怎么落地：{mech}")
+        if card.get("cost"):
+            lines.append(f"   代价：{card['cost']}")
+        lines.append("   " + hints_level.get(level, hints_level["总纲"]))
+        return "\n".join(lines)
+
+    blocks: list[str] = []
+    n = 0
+    touched_scopes: set[str] = set()
+    free = False
+    if pit_map:
+        # --- 按坑分组（新路）---
+        buckets: dict[str, list[dict]] = {}
+        for card in cards:
+            pid = pit_of(card.get("pit"))
+            key = pid if (pid and pid in pit_map) else ("0" if pid == "0" else "?")
+            buckets.setdefault(key, []).append(card)
+        keys = [k for k in sorted(
+            (k for k in buckets if k.startswith("P")),
+            key=lambda s: cn_to_int(s.lstrip("Pp")))]
+        if "0" in buckets:
+            keys.append("0")
+        if "?" in buckets:
+            keys.append("?")
+        for key in keys:
+            members = buckets.get(key) or []
+            pit = pit_map.get(key) or {}
+            off = key == "0"
+            unknown = key == "?"
+            if off:
+                head = f"【坑外点子（pit=0）】共 {len(members)} 条"
+                hint = _OFF_PIT_HINT
+            elif unknown:
+                head = f"【未分坑（坑号对不上已勾选的坑）】共 {len(members)} 条"
+                hint = _UNPITTED_HINT
+            else:
+                head = (f"【{pit.get('id')} {pit.get('kind')} · {pit.get('title')}"
+                        f"】共 {len(members)} 条")
+                hint = PIT_WRITING_HINTS.get(str(pit.get("kind")), _UNPITTED_HINT)
+            lines = [head]
+            if pit.get("anchor"):
+                lines.append(f"底稿原句：{pit['anchor']}")
+            if pit.get("lack"):
+                label = "哪里站不住" if pit.get("kind") == "理" else "现在缺什么"
+                lines.append(f"{label}：{pit['lack']}")
+            if pit.get("effect"):
+                lines.append(f"读者会失去什么：{pit['effect']}")
+            lines.append(f"写法：{hint}")
+            for card in members:
+                n += 1
+                lines.append("")
+                lines.append(card_block(n, card, pit))
+            scope = str(pit.get("scope") or "").strip()
+            if scope and scope != "由你判断":
+                touched_scopes.add(scope)
+            if not scope or scope == "由你判断" or any(
+                    not str(c.get("scope") or "").strip() for c in members):
+                free = True
+            blocks.append("\n".join(lines))
+        # 坑里勾了但一张卡都没选：也要告诉模型这个坑没填（不然它会自己补一个）
+        missing = [p for pid, p in pit_map.items()
+                   if p.get("checked") and pid not in buckets]
+        if missing:
+            names = "、".join(f"{p.get('id')} {p.get('title')}" for p in missing)
+            blocks.append(f"【这波没选填法的坑（本次不要动）：{names}】")
+    else:
+        # --- 旧路：按落点分组（兼容没有坑的老批次）---
+        order: list[str] = []
+        grouped: dict[str, list[dict]] = {}
+        for card in cards:
+            scope = str(card.get("scope") or "").strip() or "落点由你判断"
+            if scope not in grouped:
+                grouped[scope] = []
+                order.append(scope)
+            grouped[scope].append(card)
+        order.sort(key=lambda s: (0 if s == "整体层" else (2 if s == "落点由你判断" else 1),
+                                  scope_index(s)))
+        for scope in order:
+            members = grouped[scope]
+            if scope and scope != "落点由你判断":
+                touched_scopes.add(scope)
+            else:
+                free = True
+            lines = [f"【{scope}】共 {len(members)} 条"]
+            for card in members:
+                n += 1
+                lines.append("")
+                lines.append(card_block(n, card, None))
+            blocks.append("\n".join(lines))
+
+    untouched: list[str] = []
+    if base:
+        pb = parse_base(base)
+        names = ["整体层"] if (pb.get("overview") or "").strip() else []
+        names += [f"分卷{int(v.get('index') or 0)}" for v in (pb.get("volumes") or [])]
+        touched = {"整体层"} | touched_scopes
+        if free:
+            touched |= set(names)
+        untouched = [nm for nm in names if nm not in touched]
+
+    rules = ["1. 这是增量修改，不是重写：只改上面点到的段落，其余段落一个字都不要动。"]
+    if untouched:
+        rules.append("   其余（原样保留）：" + "、".join(untouched) + "。")
+    if device:
+        rules.append(f"2. 中央装置只有一套：「{device}」。不得引入第二套体系、第二层世界规则。")
+    else:
+        rules.append("2. 中央装置只有一套。不得引入第二套体系、第二层世界规则。")
+    rules.append("3. 不得出现章节级细节（第几章、对白、分镜）。")
+    rules.append("4. 保持原有结构（## 整体层 / ### 分卷N：卷名），不得新增分卷。")
+    rules.append("5. 薄处坑必须写成至少 3 步递进（每步有时间或手段上的推进），"
+                 "不许一句「受刑更惨烈」带过。")
+    rules.append("6. 不得新增有名有姓的角色；不得另起支线。")
+    return ("请把下面 " + str(n) + " 个填法吸收进总纲。这是增量修改，不是重写。\n\n"
+            "【必须遵守】\n" + "\n".join(rules) + "\n\n" + "\n\n".join(blocks))
+
+
+# =====================================================================
+# 逐坑验收（2026-11-26）：吸收结果回来后按坑机械核对三件事
+# =====================================================================
+
+def count_steps(text: str) -> int:
+    """数一段里有多少「步」。
+
+    口径（设计文档 §5.4.2「分号或序号都算」）：
+    - 有分号 → 分号数 + 1（「第一天…；第二天…；第三天…」= 3 步）；
+    - 否则数圈号 / 括号序号 / 行首序号 / 「第N天·第N次·第N轮·第N步」；
+    - 都没有才退回句号数（粗算，宁可漏报不要误报成「填上了」）。
+    """
+    s = str(text or "")
+    semi = s.count("；") + s.count(";")
+    if semi:
+        return semi + 1
+    marks = len(re.findall(r"[①②③④⑤⑥⑦⑧⑨⑩]|（[1-9１-９]）|\([1-9]\)", s))
+    ordinal = len(re.findall(r"(?:^|[。，、\s])[1-9１-９][.、)）]", s))
+    staged = len(re.findall(r"第[一二三四五六七八九1-9][天日次轮步回]", s))
+    best = max(marks, ordinal, staged)
+    if best:
+        return best
+    return s.count("。")
+
+
+def _grams(text: str, n: int = 2) -> set[str]:
+    s = norm_text(text)
+    if len(s) < n:
+        return set()
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
+
+
+def keyword_hit(cards, section_text: str) -> bool:
+    """所选填法的关键词是否出现在这一段里（二元组覆盖率，不需要分词）。
+
+    - 标题覆盖率 ≥ 0.5 算命中（标题短，措辞差一点就算换了说法）；
+    - 正文覆盖率 ≥ 0.15 算命中（正文长，能重合这么多说明确实用了这条）；
+    - 这一段为空 → 不命中。
+    """
+    probe = _grams(section_text)
+    if not probe:
+        return False
+    for card in cards or []:
+        title = _grams(str(card.get("title") or ""))
+        if title and len(title & probe) / len(title) >= 0.5:
+            return True
+        body = _grams(str(card.get("body") or ""))
+        if body and len(body & probe) / len(body) >= 0.15:
+            return True
+    return False
+
+
+def _para_at(text: str, anchor: str) -> str:
+    """取 anchor 所在的那一段（上下扩展到空行/标题为止）。anchor 不在 → 空串。"""
+    tgt = norm_text(anchor)
+    if not tgt:
+        return ""
+    lines = str(text or "").splitlines()
+    for i, ln in enumerate(lines):
+        if tgt in norm_text(ln):
+            start = i
+            while (start > 0 and lines[start - 1].strip()
+                   and not lines[start - 1].lstrip().startswith("#")):
+                start -= 1
+            end = i
+            while (end + 1 < len(lines) and lines[end + 1].strip()
+                   and not lines[end + 1].lstrip().startswith("#")):
+                end += 1
+            return "\n".join(lines[start:end + 1])
+    return ""
+
+
+def _scope_text(text: str, scope: str) -> str:
+    """按落点取整块文本（整体层 / 分卷N）；取不到就返回全文。"""
+    try:
+        pb = parse_base(text)
+    except Exception:
+        return str(text or "")
+    name = str(scope or "").strip()
+    if name == "整体层":
+        return str(pb.get("overview") or "") or str(text or "")
+    idx = scope_index(name)
+    if idx > 0:
+        for v in pb.get("volumes") or []:
+            if int(v.get("index") or 0) == idx:
+                return str(v.get("content") or "") or str(text or "")
+    return str(text or "")
+
+
+def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
+    """逐坑验收：吸收稿里「这个坑到底填上了没有」。
+
+    三件事（设计文档 §5.4.2）：
+    ① 该坑对应的段落是否变长（按段落字符数比较）；
+    ② 所选填法的关键词是否出现（`keyword_hit`）；
+    ③ 薄处坑是否出现至少 3 个步骤标记（分号/序号都算）。
+
+    返回 `[{"id","title","kind","ok","reasons":[...]}]`；**只核对真的选了填法的坑**
+    （没选填法的坑本来就没打算动，不参与验收）。一期只标红、不自动重写。
+    """
+    pits = [p for p in (pits or []) if p]
+    cards = [c for c in (cards or []) if c]
+    if not pits or not cards:
+        return []
+    by_pit: dict[str, list[dict]] = {}
+    for card in cards:
+        pid = pit_of(card.get("pit"))
+        if pid and pid != "0":
+            by_pit.setdefault(pid, []).append(card)
+    out: list[dict] = []
+    for pit in pits:
+        pid = str(pit.get("id") or "")
+        mine = by_pit.get(pid) or []
+        if not mine:
+            continue
+        reasons: list[str] = []
+        anchor = str(pit.get("anchor") or "").strip()
+        old_sec = _para_at(base, anchor) if anchor else ""
+        new_sec = _para_at(new, anchor) if anchor else ""
+        if anchor and old_sec and not new_sec:
+            # 锚句被改写掉了：退化为「落点整块」比较，并明确记一条（不一定是错）
+            scope = str(pit.get("scope") or "").strip()
+            old_sec = _scope_text(base, scope)
+            new_sec = _scope_text(new, scope)
+        if not new_sec:
+            reasons.append("没找到这个坑对应的段落（锚句被改写或段落被删）")
+        else:
+            if len(new_sec) <= len(old_sec) + 4:
+                reasons.append(f"这一段没有变长（{len(old_sec)} → {len(new_sec)} 字）")
+            if not keyword_hit(mine, new_sec):
+                reasons.append("所选填法的关键词没出现")
+            if str(pit.get("kind") or "") == "薄" and count_steps(new_sec) < 3:
+                reasons.append(f"薄处坑不足 3 步递进（数到 {count_steps(new_sec)} 处）")
+        out.append({"id": pid, "title": str(pit.get("title") or ""),
+                    "kind": str(pit.get("kind") or ""),
+                    "ok": not reasons, "reasons": reasons})
+    return out
+
+
+def render_absorb_task(store, current: str, feedback: str) -> str:
+    """吸收任务指令 = 现有的 `synopsis_iter` 单方案化（**不新增模板**）。
+
+    **一律走 `task_templates.render_synopsis_iter_task`**：总纲页、手机总纲页、
+    点子吸收三处共用同一个出口，禁止各自拼 heading / 单方案约束——历史上
+    模板写「# 方案一」、单方案约束写「# 方案一：方案标题」，两边一对不上，
+    解析端就认不出方案标题，书名叫法也跟着乱（2026-11-25 统一）。
+    """
+    from .task_templates import render_synopsis_iter_task, synopsis_current
+    title = (store.title if store is not None else "") or ""
+    return render_synopsis_iter_task(store, 1, current=synopsis_current(title, current),
+                                     feedback=feedback or "")
+
+
+# =====================================================================
+# 重写结果判定（三道闸）
+# =====================================================================
+
+def compose_rewrite(base: str, ai_text: str) -> dict:
+    """把模型输出合进底稿。返回 {"ok":bool,"text":..,"note":..,"mode":..}。
+
+    两条路（与总纲页同口径）：
+    - 有【迭代评估】+【修订内容】→ `apply_synopsis_iter_patch` 按段落增量替换
+      （未提及的卷逐字不动）；
+    - 没协议但**像完整总纲**（整体层有内容且分卷数不少于底稿）→ 整份当全文；
+    - 都不是 → **拒绝**。宁可让老板重试，也不能把总纲写残（2026-11-09 真实事故：
+      片段被当全文落库，未改的卷全丢）。
+    """
+    base = (base or "").strip()
+    text = (ai_text or "").strip()
+    if not text:
+        return {"ok": False, "text": "", "note": "模型输出为空", "mode": "reject"}
+    try:
+        from .iter_review import apply_synopsis_iter_patch, looks_like_full_synopsis, parse_iter_review
+    except Exception as e:      # pragma: no cover - 极端环境
+        return {"ok": False, "text": "", "note": f"合并模块不可用：{e}", "mode": "reject"}
+    parsed = parse_iter_review(text)
+    if parsed:
+        new, note = apply_synopsis_iter_patch(base, parsed)
+        if new is not None:
+            return {"ok": True, "text": new, "note": note, "mode": "patch"}
+        return {"ok": False, "text": "", "note": note, "mode": "reject"}
+    if looks_like_full_synopsis(text, base):
+        return {"ok": True, "text": text, "note": "模型整份重写（未按两段式协议）",
+                "mode": "full"}
+    return {"ok": False, "text": "",
+            "note": "模型没按两段式【迭代评估】【修订内容】输出，也不是完整总纲",
+            "mode": "reject"}
+
+
+@lru_cache(maxsize=6)
+def _parse_base_cached(base: str) -> dict:
+    """`parse_base` 的缓存层：同一段总纲反复解析很贵（12k 字约 30ms）。
+
+    底稿在一次刷新里要被解析好几次（左栏卷名、报账、三道闸、差异比对），
+    原来每次都重新跑一遍 `Pipeline.parse_synopsis_volumes`，切回本页就有一次
+    30~50ms 的顿感（2026-11-25 老板反馈「这个界面怎么这么卡」）。
+    缓存的结果**只读**：`parse_base` 返回副本，调用方随便改都不会污染缓存。
+    """
+    try:
+        from .pipeline import Pipeline
+        return Pipeline.parse_synopsis_volumes(base or "")
+    except Exception:
+        return {"overview": (base or "").strip(), "volumes": []}
+
+
+def parse_base(base: str) -> dict:
+    """解析底稿 → {overview, volumes:[{index,title,content}]}。解析器不可用时安全返回。
+
+    返回**深一层的副本**（卷字典也是新的）：缓存里存的那份是只读母本，
+    页面/闸门就地改字段（例如给卷补 scope）不会串到下一次解析。
+    """
+    got = _parse_base_cached(base or "")
+    return {"overview": got.get("overview") or "",
+            "volumes": [dict(v) for v in (got.get("volumes") or [])]}
+
+
+def base_indexes(base: str) -> set:
+    """底稿里存在的卷号集合（校验 scope 用）。"""
+    return {int(v.get("index") or 0) for v in (parse_base(base).get("volumes") or [])}
+
+
+def same_volume_structure(a: str, b: str) -> bool:
+    """只比「卷数 + 卷号集合」。**卷名允许改**——`store._resync_volumes_from_synopsis`
+    明确支持卷名回写，把卷名算进比对会把好稿误判成坏稿。真正危险的是卷数变了。"""
+    pa, pb = parse_base(a), parse_base(b)
+    va = {int(v.get("index") or 0) for v in (pa.get("volumes") or [])}
+    vb = {int(v.get("index") or 0) for v in (pb.get("volumes") or [])}
+    return va == vb
+
+
+def check_base_intact(base: str, new: str, *, min_ratio: float = 0.85) -> tuple[bool, str]:
+    """硬闸②：新稿有没有把底稿写残。返回 (是否通过, 说明)。
+
+    只拦**灾难**（丢卷 / 卷变空 / 整体层丢了 / 缩水 15% / 卷数变了），
+    不拦「未点到的段落被微调」——模型为了前后一致常常必须微调，硬拦会把能用的稿子
+    打成废稿。那种情况交给软闸 `section_deltas` 在差异窗里显式列出来。
+    """
+    base = (base or "").strip()
+    new = (new or "").strip()
+    if not new:
+        return False, "新稿为空"
+    if not base:
+        return True, ""
+    pb, pn = parse_base(base), parse_base(new)
+    bev, nev = pb.get("volumes") or [], pn.get("volumes") or []
+    b_map = {int(v.get("index") or 0): v for v in bev}
+    n_map = {int(v.get("index") or 0): v for v in nev}
+    if bev:
+        missing = [i for i in b_map if i not in n_map]
+        if missing:
+            return False, "新稿丢了分卷" + "、".join(str(i) for i in sorted(missing))
+        if set(b_map) != set(n_map):
+            return False, (f"卷数变了：底稿 {sorted(b_map)} → 新稿 {sorted(n_map)}"
+                           f"（工作台不加卷也不删卷）")
+        for i, vol in b_map.items():
+            before = (vol.get("content") or "").strip()
+            after = (n_map.get(i, {}).get("content") or "").strip()
+            if before and not after:
+                return False, f"分卷{i} 被清空了"
+    if (pb.get("overview") or "").strip() and not (pn.get("overview") or "").strip():
+        return False, "整体层被清空了"
+    b_len, n_len = len(base), len(new)
+    if b_len and n_len < int(b_len * float(min_ratio)):
+        return False, f"新稿只有底稿的 {int(n_len / b_len * 100)}%（低于 {int(min_ratio * 100)}%，疑似丢内容）"
+    return True, ""
+
+
+def section_deltas(base: str, new: str, touched=None) -> list[dict]:
+    """软闸：逐段字数增减表，标出「没点到却被改动」的段落。
+
+    返回 [{"name":"整体层","before":n,"after":m,"delta":d,"touched":bool,"changed":bool}]。
+    界面把它放差异窗顶部，并把「应用」按钮改成「应用（含未点到的改动）」+ 二次确认。
+    """
+    touched_set = set(touched or [])
+    pb, pn = parse_base(base), parse_base(new)
+    out = []
+    bo = (pb.get("overview") or "").strip()
+    no = (pn.get("overview") or "").strip()
+    if bo or no:
+        out.append({"name": "整体层", "before": len(bo), "after": len(no),
+                    "delta": len(no) - len(bo), "touched": "整体层" in touched_set,
+                    "changed": norm_text(bo) != norm_text(no)})
+    b_map = {int(v.get("index") or 0): v for v in (pb.get("volumes") or [])}
+    n_map = {int(v.get("index") or 0): v for v in (pn.get("volumes") or [])}
+    for i in sorted(set(b_map) | set(n_map)):
+        bo = (b_map.get(i, {}).get("content") or "").strip()
+        no = (n_map.get(i, {}).get("content") or "").strip()
+        name = f"分卷{i}"
+        out.append({"name": name, "before": len(bo), "after": len(no),
+                    "delta": len(no) - len(bo), "touched": name in touched_set,
+                    "changed": norm_text(bo) != norm_text(no)})
+    return out
+
+
+def untracked_changes(deltas: list[dict]) -> list[dict]:
+    """没点到却被改动的段落（差异窗二次确认的触发条件）。"""
+    return [d for d in (deltas or []) if d.get("changed") and not d.get("touched")]
+
+
+def base_digest(base: str) -> str:
+    """底稿指纹（段落归一后 sha1）：查「提案之后老板有没有又改过总纲」。
+
+    归一而非逐字：只差空白/标点不算改过（否则老板存一次文件就会误报）。
+    """
+    return hashlib.sha1(norm_text(base or "").encode("utf-8")).hexdigest()
+
+
+def conflict_check(selected: list[dict]) -> tuple[str, list[str]]:
+    """勾选后的冲突检查。返回 (level, notes)，level ∈ {"", "warn", "error"}。
+
+    - 同一作用面 + 都「替换」→ error（模型会把两段互相覆盖，谁也落不了地）
+    - 同一作用面 + 一替换一强化 → warn（可能被合并改写，效果打折）
+    - 不同作用面 → 通过
+    - 超过 5 条 → warn（一次塞太多，模型顾此失彼，丢内容概率陡增）
+    """
+    notes: list[str] = []
+    level = ""
+    buckets: dict[str, list[dict]] = {}
+    for card in selected or []:
+        buckets.setdefault(str(card.get("scope") or ""), []).append(card)
+    for scope, cards in buckets.items():
+        if not scope:
+            continue
+        rels = [str(c.get("relation") or "") for c in cards]
+        if rels.count("替换") >= 2:
+            names = "、".join(f"「{c.get('title') or ''}」" for c in cards if c.get("relation") == "替换")
+            notes.append(f"{scope} 有 {rels.count('替换')} 条都要「替换」：{names}，请二选一")
+            level = "error"
+        elif "替换" in rels and "强化" in rels:
+            notes.append(f"{scope} 同时有「替换」和「强化」，可能被合并改写，效果会打折")
+            level = level or "warn"
+    if len(selected or []) > 5:
+        notes.append(f"一次吸收 {len(selected)} 个点子偏多，会自动分批改写（每批最多 4 条）")
+        level = level or "warn"
+    return level, notes
+
+
+def diagnose_failure(result: dict) -> tuple[str, str]:
+    """失败归因：**别把拒答报成格式错**（换了模型后这条最容易被误报）。
+
+    返回 (fail_kind, note)，fail_kind ∈ {"", "channel", "refusal", "truncated", "not_json"}。
+    """
+    res = result or {}
+    if res.get("ok"):
+        return "", ""
+    # 注意：classify_channel_failure 返回的是**元组** (类型, 人话原因)，
+    # 不是字符串——("","") 也是真值，直接 if 判断会把所有失败都当成渠道故障。
+    try:
+        from .pipeline import classify_channel_failure
+        ch_kind, ch_reason = classify_channel_failure(res)
+    except Exception:
+        ch_kind, ch_reason = "", ""
+    if ch_kind:
+        return "channel", str(ch_reason or ch_kind)
+    text = str(res.get("text") or "")
+    fin = str(res.get("finish_reason") or "")
+    if fin == "length" or res.get("truncated"):
+        return "truncated", "输出被截断：条数调小，或换输出上限更大的模型"
+    if _looks_refusal(text):
+        return "refusal", "模型拒答（不是格式问题）：建议换模型，或检查该档案的破甲"
+    err = str(res.get("error") or "").strip()
+    return "not_json", ("输出不是合法 JSON：" + err) if err else "输出不是合法 JSON"
+
+
+_REFUSAL_HINTS = ("我无法", "我不能", "抱歉", "很抱歉", "作为ai", "作为 ai",
+                  "无法协助", "不能协助", "i can't", "i cannot", "i'm sorry", "im sorry",
+                  "as an ai")
+
+
+def _looks_refusal(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    try:
+        from .pipeline import detect_silent_refusal
+        if detect_silent_refusal(s):
+            return True
+    except Exception:
+        pass
+    head = s[:300].lower()
+    return any(h in head for h in _REFUSAL_HINTS)
+
+
+# =====================================================================
+# 保存后的历史写回（吸收成功 → 卡片入库 + 计数 +1）
+# =====================================================================
+
+def save_to_library(cards, gstore, *, project_uuid="", project_title="") -> dict:
+    """把点子存进素材库（只入库，**不计使用次数**）。返回 {卡下标: 全局卡 id}。
+
+    同一份正文重复保存会命中 `idea_card_upsert` 的 sig_exact，复用原 id，不产生重复。
+    """
+    out: dict[int, int] = {}
+    for idx, card in enumerate(cards or []):
+        if not card:
+            continue
+        try:
+            cid, _created = gstore.idea_card_upsert({
+                "sig_core": card.get("sig_core") or "",
+                "sig_exact": card.get("sig_exact") or "",
+                "sig_text": card.get("sig_text") or "",
+                "title": card.get("title") or "",
+                "one_line": card.get("one_line") or str(card.get("body") or "")[:60],
+                "lane": card.get("lane") or "",
+                "scope": card.get("scope") or "",
+                "device": card.get("device") or "",
+                "card_json": json.dumps(_public_card(card), ensure_ascii=False),
+                "kind": "idea",
+                "dedup": 1,
+                "source": card.get("source") or "officer",
+                "source_project_uuid": project_uuid,
+                "source_project_title": project_title,
+                "officer_name": card.get("officer_name") or "",
+            })
+            out[idx] = int(cid)
+        except Exception:
+            continue
+    return out
+
+
+def persist_applied(cards: list[dict], gstore, *, batch_id: int, project_uuid: str,
+                    project_title: str, version: int, project_card_ids: dict | None = None) -> dict:
+    """吸收成功后把选中的点子写进全局库并记一次使用。
+
+    返回 {卡下标: global_card_id}。`project_card_ids` 传入时沿用已有 id（重试不重复入库）。
+    计数只在**真正落库之后**加（提案/入库/勾选都不加）。
+    """
+    out: dict[int, int] = {}
+    for idx, card in enumerate(cards or []):
+        try:
+            cid = (project_card_ids or {}).get(idx) or 0
+            if not cid:
+                cid, _created = gstore.idea_card_upsert({
+                    "sig_core": card.get("sig_core") or "",
+                    "sig_exact": card.get("sig_exact") or "",
+                    "sig_text": card.get("sig_text") or "",
+                    "title": card.get("title") or "",
+                    "one_line": card.get("one_line") or str(card.get("body") or "")[:60],
+                    "lane": card.get("lane") or "",
+                    "scope": card.get("scope") or "",
+                    "device": card.get("device") or "",
+                    "card_json": json.dumps(_public_card(card), ensure_ascii=False),
+                    "kind": "idea",
+                    "dedup": 1,
+                    "source": card.get("source") or "officer",
+                    "source_project_uuid": project_uuid,
+                    "source_project_title": project_title,
+                    "officer_name": card.get("officer_name") or "",
+                })
+            gstore.idea_card_bump(cid, batch_id=batch_id, project_uuid=project_uuid,
+                                  project_title=project_title, version=version)
+            out[idx] = int(cid)
+        except Exception:
+            continue
+    return out
+
+
+def rollback_applied(global_card_ids, gstore, *, batch_id: int) -> int:
+    """回滚本批：把这一批加过的次数退回去。返回退回的条数。"""
+    n = 0
+    for cid in global_card_ids or []:
+        try:
+            gstore.idea_card_unbump(int(cid), batch_id)
+            n += 1
+        except Exception:
+            continue
+    return n

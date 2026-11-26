@@ -27,10 +27,11 @@
 还容易与 check/style/memory 等机械 JSON 任务的纪律冲突。
 
 按角色路由（assembler.JAILBREAK_MODES）：
-- full（创作系）：预确认 + 锚定层 + 推杆层全套
+- full（创作系 + 记忆提取 memory）：预确认 + 锚定层 + 条款 + 推杆层全套，
+  照档案作者设计的段位原样排。记忆提取唯一的删减是 ---PREFILL--- 预填充
+  （「接着写半句话」的形态，JSON 任务接不了），见 assembler 的 is_memory 分支。
 - light（审稿系 check/style）：只注入代码内置 LIGHT_PUSHER「引用许可」，
   不注入创作宣言
-- off（memory）：纯机械 JSON 提取，完全不注入
 """
 import json
 import re

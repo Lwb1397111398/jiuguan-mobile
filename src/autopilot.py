@@ -223,8 +223,9 @@ class AutoPilot:
         if not s or not (s.get("content") or "").strip():
             return {"kind": "synopsis"}
         if not s.get("is_locked"):
+            # 书名一律 store.title（= 总纲名 = 小说名），不取 synopsis 历史快照里的旧标题
             return {"kind": "synopsis_lock", "content": s.get("content") or "",
-                    "title": s.get("title") or ""}
+                    "title": store.title}
         chapters = store.list_chapters()
         for v in store.list_volumes():
             vchs = sorted((c for c in chapters if c.get("volume_id") == v["id"]),
@@ -622,13 +623,17 @@ class AutoPilot:
                 parsed = Pipeline.parse_synopsis_volumes(pick["content"])
                 if not parsed.get("volumes"):
                     raise ValueError("总纲没有识别到「### 分卷」结构")
-                self._lock_with_volumes(pick["content"], pick["title"],
+                # 书名红线（对齐桌面 2026-11-25）：AI 自拟方案名只在还没有书名时采用，
+                # 之后一律以 meta.book_title 为准——否则自动模式每轮都换书名。
+                if not (store.get_meta("book_title", "") or "").strip():
+                    store.set_book_title(pick.get("title") or "")
+                self._lock_with_volumes(pick["content"], store.title,
                                         parsed["volumes"])
             elif kind == "synopsis_lock":
                 parsed = Pipeline.parse_synopsis_volumes(step["content"])
                 if not parsed.get("volumes"):
                     raise ValueError("总纲没有识别到「### 分卷」结构")
-                self._lock_with_volumes(step["content"], step.get("title") or "",
+                self._lock_with_volumes(step["content"], store.title,
                                         parsed["volumes"])
             elif kind == "volume_split":
                 # 解析门槛 + 章数校验与桌面同源（2026-11-17）
@@ -957,6 +962,13 @@ class AutoPilot:
                     when = f"（渠道提示：{hint[:40]} 后恢复）" if hint else ""
                     self._fail(step, f"模型额度已用尽{when}：重试救不回来。"
                                      "可换到其他渠道/模型档案，或等额度重置后点「继续」")
+                    return
+                # 平台审核/渠道拦截/模型拒答（2026-11-25，对齐桌面 _step_archive）：
+                # 同一份报文再发还是被拦，重试只烧配额，按红线直接停下报因。
+                if bool(r.get("safety_blocked")) or (r.get("code") or "") in (
+                        "safety_blocked", "upstream_blocked", "refusal", "blocked_output"):
+                    self._fail(step, f"归档被拦下：{r.get('error', '')}"
+                                     "换渠道或记忆模型档案后再点「继续」，也可改用手动归档。")
                     return
                 self._fail(step, f"归档失败：{r.get('error', '')}")
                 return

@@ -53,6 +53,7 @@ import sqlite3
 import tempfile
 
 from . import db, sync_config
+from .dual_rules import normalize_book_title
 from .exporter import _rekey_db_copy
 from .paths import app_data_dir
 from .s3 import S3Error
@@ -245,14 +246,22 @@ def list_local_projects(app_state) -> list:
             continue
         seen.add(norm)
         meta = read_meta_ro(os.path.join(path, "project.db"))
-        title = meta.get("project_title") or r.get("title") or os.path.basename(path)
-        uid = meta.get("project_uuid") or project_uuid_of(title, meta.get("created_at", ""))
+        # 身份种子只用 project_title（建项目名）：book_title 改名不能等于换书，
+        # 否则云端 manifest / 墓碑会贴到别的书上（2026-11-25 书名改造红线）。
+        seed_title = meta.get("project_title") or os.path.basename(path)
+        title = (normalize_book_title(meta.get("book_title", ""))
+                 or meta.get("project_title") or r.get("title")
+                 or os.path.basename(path))
+        uid = meta.get("project_uuid") or project_uuid_of(seed_title, meta.get("created_at", ""))
         out.append({"path": path, "title": title, "uuid": uid})
     return out
 
 
 def sync_uid_for_path(path: str) -> str:
-    """只读 project.db 拿项目身份。必须在删文件夹**之前**调用。"""
+    """只读 project.db 拿项目身份。必须在删文件夹**之前**调用。
+
+    **身份种子只用 project_title**：书名（meta.book_title）改名不影响 uuid。
+    """
     meta = read_meta_ro(os.path.join(path, "project.db"))
     return meta.get("project_uuid") or project_uuid_of(
         meta.get("project_title") or os.path.basename(path.rstrip("/\\")),
@@ -407,7 +416,9 @@ class SyncEngine:
         uid = store.get_meta("project_uuid", "")
         if uid:
             return uid
-        title = store.title
+        # 身份种子必须是建项目名（project_title），不能用 store.title：
+        # 书名 book_title 改名不能让老项目算出另一个 uuid（墓碑会贴错书）。
+        title = store.get_meta("project_title", "未命名作品")
         uid = project_uuid_of(title, store.get_meta("created_at", ""))
         store.set_meta("project_uuid", uid)
         return uid

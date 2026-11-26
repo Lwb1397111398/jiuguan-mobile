@@ -14,6 +14,7 @@ from datetime import datetime
 from xml.sax.saxutils import escape
 
 from .store import ProjectStore
+from .dual_rules import normalize_book_title
 from .chapter_outline import chapter_outline_text
 from .api import encrypt_key, decrypt_key
 from .paths import is_cache_path
@@ -141,13 +142,17 @@ def export_prose(store: ProjectStore, fmt: str, path: str,
 
 
 def _heading_prefix(store: ProjectStore, include_synopsis: bool) -> str:
-    """勾选「包含总纲」时置顶的总纲段（不再用 ==== 分隔线）。"""
+    """勾选「包含总纲」时置顶的总纲段（不再用 ==== 分隔线）。
+
+    标题用 `store.title`（书名 = 总纲名 = 小说名，唯一读点），
+    不再读 `synopsis.title`——那只是每版总纲的历史快照。
+    """
     if not include_synopsis:
         return ""
     s = store.current_synopsis()
     if not s:
         return ""
-    return (f"【总纲】{s.get('title', '')}\n{s['content']}\n").strip()
+    return (f"【总纲】{store.title}\n{s['content']}\n").strip()
 
 
 def _export_txt(store, chapters, title, path, include_synopsis, include_outline) -> tuple[bool, str]:
@@ -374,8 +379,12 @@ def describe_project_backup(backup_path: str) -> dict:
     _verify_db(backup_path, required_tables=PROJECT_BACKUP_TABLES)
     con = sqlite3.connect(backup_path)
     try:
-        r = con.execute("SELECT value FROM meta WHERE key='project_title'").fetchone()
-        title = (r[0] if r else "") or ""
+        # 书名优先 meta.book_title（= 总纲名），回落建项目名：
+        # 恢复备份时确认框要显示「这本书叫什么」，不是「文件夹叫什么」
+        rows = con.execute(
+            "SELECT key, value FROM meta WHERE key IN ('book_title','project_title')").fetchall()
+        meta = {k: (v or "") for k, v in rows}
+        title = normalize_book_title(meta.get("book_title", "")) or meta.get("project_title", "")
         chapters = int(con.execute("SELECT COUNT(*) FROM chapters").fetchone()[0])
         r = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         schema = (r[0] if r else "") or ""

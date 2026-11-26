@@ -132,8 +132,48 @@ GLOBAL_SETTING_DEFAULTS = {
     "sync_auto_push": "1",               # 内容改动静默 60 秒后自动上传
     "sync_include_logs": "0",            # 连请求日志一起同步（体积大，默认只同步内容）
     "sync_history_keep": "5",            # 云端每个项目留几份历史（0=关闭云端历史，覆盖后不可恢复）
+    # ---------- 总纲点子工作台（2026-11-24）----------
+    # 点子官配置只放这里，不进模型档案页：密钥/地址/模型名/破甲/上下文/价格全在
+    # model_profiles 里，这里只存「引用哪个档案 + 关注点/路线/条数」。
+    # 两个键都默认空串（= 用代码内置默认）；注意空串会被 if v: 判空回退默认，
+    # 所以「清空恢复默认」就是写空串，不要写 "{}"。
+    "idea_officers": "",                 # JSON：{"version":1,"officers":[{...}]}
+    "idea_workbench": "",                # JSON：重写/修复档案、复用阈值、并发数、避重条数、禁用套路
 }
 GLOBAL_SETTING_KEYS = frozenset(GLOBAL_SETTING_DEFAULTS)
+
+# ---------- 点子库写字段白名单（2026-11-24） ----------
+# 拼 SQL 的列名只能来自这里，不接受调用方自由传 key。
+_IDEA_CARD_WRITE = frozenset({
+    "sig_core", "sig_exact", "sig_text", "title", "one_line", "lane", "scope", "device",
+    "card_json", "kind", "dedup", "source", "source_project_uuid", "source_project_title",
+    "officer_name", "note",
+})
+_IDEA_BATCH_WRITE = frozenset({
+    "project_uuid", "project_title", "base_title", "base_version", "base_source",
+    "base_profile_id", "base_content", "base_digest", "goal", "extra_json", "status", "calls",
+    "in_tokens", "out_tokens", "cost_json", "rewrite_content", "rewrite_note",
+    "applied_mode", "applied_version", "rollback_version", "rolled_back", "parent_batch_id",
+})
+_IDEA_ITEM_WRITE = frozenset({
+    "officer_id", "officer_name", "profile_id", "profile_name", "profile_model", "family",
+    "fed_chars", "fed_mode", "card_json", "raw_text", "fail_kind", "fail_note",
+    "sig_core", "sig_exact", "sig_text", "lane", "title", "scope", "change_summary",
+    "issues_json", "history_json", "merged_from", "selectable", "selected", "applied",
+    "global_card_id",
+})
+
+
+def _json_or_text(key: str, value):
+    """列表/字典自动转 JSON 文本（sqlite3 不接受 list/dict），布尔转 0/1。"""
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False)
+    if value is None:
+        return ""
+    return value
+
 
 # 破甲相关设置键（迁移到全局 meta，不走 project_settings）
 _JAILBREAK_META_KEYS = ("active_jailbreak", "jailbreak_enabled",
@@ -543,7 +583,7 @@ class GlobalStore:
         self.set_meta("jailbreak_profile_id", "" if pid is None else str(pid))
 
     def get_jailbreak_enabled(self) -> bool:
-        """破限开关（按角色路由注入：创作系 full/审稿系 light/memory off，默认开）。"""
+        """破限开关（按角色路由注入：创作系 full / 审稿系 light / 记忆提取 archive，默认开）。"""
         return str(self.get_meta("jailbreak_enabled", "1")).strip() == "1"
 
     def set_jailbreak_enabled(self, enabled: bool):
@@ -569,6 +609,19 @@ class GlobalStore:
 
     def set_jailbreak_completion_guard(self, enabled: bool):
         self.set_meta("jailbreak_completion_guard", "1" if enabled else "0")
+
+    def get_jailbreak_memory_pusher(self) -> bool:
+        """记忆提取是否带破甲（2026-11-25，默认开）。
+
+        开 = 记忆提取注入档案的锚定层 + 创作条款 + 档案推杆，并压一句「只输出 JSON」
+        的整理许可（预确认/预填充/runtime 协议栈三段不发，否则 JSON 会被带成正文）；
+        关 = 回到项目最初的零注入行为（被拒答时只会显示成解析失败）。
+        只想减弱、不想全关时用「破甲强度=轻量」：那时只发许可推杆、不带档案原文。
+        """
+        return str(self.get_meta("jailbreak_memory_pusher", "1")).strip() == "1"
+
+    def set_jailbreak_memory_pusher(self, enabled: bool):
+        self.set_meta("jailbreak_memory_pusher", "1" if enabled else "0")
 
     # ---------- 破甲·由模型档案直接选择（2026-09-10 取代旧的「按模型自动匹配」） ----------
     # 旧机制：每套破甲标注「适配模型关键词」，请求时按模型名反查 → 配置分散在两处，
@@ -1417,6 +1470,230 @@ class GlobalStore:
 
     def delete_role(self, role: str):
         self._exec("DELETE FROM task_routes WHERE role=?", (role,))
+
+    # ---------- 点子库（总纲点子工作台，2026-11-24） ----------
+    #
+    # 三张表都在全局库（跨项目共享）：需求是「跨书查重 + 跨书累计使用次数」，
+    # 放项目库必然漏。项目关联只记 meta.project_uuid，文件夹改名不影响。
+    # 所有写操作走 self._lock（_exec 内部加锁），与其它全局配置一致。
+
+    def idea_card_add(self, card: dict) -> int:
+        """新增一条点子卡，返回新 id。未给的字段用建表默认值。"""
+        data = {k: _json_or_text(k, v) for k, v in card.items() if k in _IDEA_CARD_WRITE}
+        cols = list(data.keys())
+        if not cols:
+            return 0
+        ts = db.now()
+        cols += ["created_at", "updated_at"]
+        params = [data[c] for c in cols[:-2]] + [ts, ts]
+        cur = self._exec(
+            f"INSERT INTO idea_cards({','.join(cols)}) VALUES({','.join('?' * len(cols))})", params)
+        return int(cur.lastrowid or 0)
+
+    def idea_card_update(self, card_id: int, **kw) -> None:
+        """按白名单字段局部更新点子卡（自动刷 updated_at）。"""
+        data = {k: _json_or_text(k, v) for k, v in kw.items() if k in _IDEA_CARD_WRITE}
+        if not data:
+            return
+        sets = ", ".join(f"{k}=?" for k in data)
+        self._exec(f"UPDATE idea_cards SET {sets}, updated_at=? WHERE id=?",
+                   list(data.values()) + [db.now(), int(card_id)])
+
+    def idea_card_delete(self, card_id: int) -> bool:
+        cur = self._exec("DELETE FROM idea_cards WHERE id=?", (int(card_id),))
+        return (cur.rowcount or 0) > 0
+
+    def idea_card_reset_use(self, card_id: int) -> None:
+        """只清使用次数与使用记录，不删点子本身。"""
+        self._exec(
+            "UPDATE idea_cards SET use_count=0, use_log='[]', last_used_at='', updated_at=? WHERE id=?",
+            (db.now(), int(card_id)))
+
+    def idea_card_get(self, card_id: int) -> dict | None:
+        """按 id 取一条点子卡（历史库界面编辑用）。"""
+        return self._one("SELECT * FROM idea_cards WHERE id=?", (int(card_id),))
+
+    def idea_cards_list(self, kind: str | None = None, lane: str | None = None,
+                        q: str | None = None, limit: int = 500,
+                        dedup_only: bool = False) -> list[dict]:
+        """按条件列点子卡（默认按最近更新倒序）。供历史库界面与事前避重共用。"""
+        where, params = [], []
+        if kind:
+            where.append("kind=?")
+            params.append(kind)
+        if lane:
+            where.append("lane=?")
+            params.append(lane)
+        if dedup_only:
+            where.append("dedup=1")
+        if q:
+            like = f"%{q}%"
+            where.append("(title LIKE ? OR one_line LIKE ? OR sig_text LIKE ? OR note LIKE ?)")
+            params += [like, like, like, like]
+        sql = "SELECT * FROM idea_cards"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return self._rows(sql, params)
+
+    def idea_card_find(self, sig_core: str | None = None, sig_exact: str | None = None,
+                       limit: int = 20) -> list[dict]:
+        """查重入口：精确签名优先，机制族签名兜底。两者都空返回空表。"""
+        rows: list[dict] = []
+        if sig_exact:
+            rows = self._rows("SELECT * FROM idea_cards WHERE sig_exact=? ORDER BY id DESC LIMIT ?",
+                              (sig_exact, max(1, int(limit))))
+        if not rows and sig_core:
+            rows = self._rows("SELECT * FROM idea_cards WHERE sig_core=? ORDER BY id DESC LIMIT ?",
+                              (sig_core, max(1, int(limit))))
+        return rows
+
+    def idea_card_upsert(self, card: dict) -> tuple[int, bool]:
+        """按「精确签名 → 机制族签名 + 标题归一」查重后写入。
+
+        命中则只更新卡片内容（次数/记录/创建时间一律保留），
+        否则新增。返回 (card_id, 是否新建)。
+        """
+        sig_exact = str(card.get("sig_exact") or "")
+        sig_core = str(card.get("sig_core") or "")
+        title = str(card.get("title") or "").strip()
+        hit = None
+        if sig_exact:
+            hit = self._one("SELECT id FROM idea_cards WHERE sig_exact=? ORDER BY id LIMIT 1", (sig_exact,))
+        if hit is None and sig_core and title:
+            hit = self._one(
+                "SELECT id FROM idea_cards WHERE sig_core=? AND TRIM(title)=? ORDER BY id LIMIT 1",
+                (sig_core, title))
+        if hit is not None:
+            cid = int(hit["id"])
+            self.idea_card_update(cid, **{k: v for k, v in card.items() if k in _IDEA_CARD_WRITE})
+            return cid, False
+        return self.idea_card_add(card), True
+
+    def idea_card_bump(self, card_id: int, *, batch_id: int = 0, project_uuid: str = "",
+                       project_title: str = "", version: int = 0) -> int:
+        """记一次「被吸收」：次数 +1 并追加使用记录（最多留 50 条）。返回新次数。"""
+        row = self._one("SELECT use_count, use_log FROM idea_cards WHERE id=?", (int(card_id),))
+        if row is None:
+            return 0
+        try:
+            log = json.loads(row.get("use_log") or "[]")
+            if not isinstance(log, list):
+                log = []
+        except (TypeError, ValueError):
+            log = []
+        ts = db.now()
+        log.append({"batch": int(batch_id), "project": str(project_uuid),
+                    "title": str(project_title), "version": int(version), "at": ts})
+        log = log[-50:]
+        count = int(row.get("use_count") or 0) + 1
+        self._exec(
+            "UPDATE idea_cards SET use_count=?, use_log=?, last_used_at=?, updated_at=? WHERE id=?",
+            (count, json.dumps(log, ensure_ascii=False), ts, ts, int(card_id)))
+        return count
+
+    def idea_card_unbump(self, card_id: int, batch_id: int) -> int:
+        """回滚本批：只退掉属于该批次的那一次使用记录，返回退后的次数。"""
+        row = self._one("SELECT use_count, use_log FROM idea_cards WHERE id=?", (int(card_id),))
+        if row is None:
+            return 0
+        try:
+            log = json.loads(row.get("use_log") or "[]")
+            if not isinstance(log, list):
+                log = []
+        except (TypeError, ValueError):
+            log = []
+        kept = [e for e in log if int((e or {}).get("batch") or 0) != int(batch_id)]
+        removed = len(log) - len(kept)
+        if removed <= 0:
+            return int(row.get("use_count") or 0)
+        count = max(0, int(row.get("use_count") or 0) - removed)
+        last = str((kept[-1] or {}).get("at") or "") if kept else ""
+        self._exec(
+            "UPDATE idea_cards SET use_count=?, use_log=?, last_used_at=?, updated_at=? WHERE id=?",
+            (count, json.dumps(kept, ensure_ascii=False), last, db.now(), int(card_id)))
+        return count
+
+    # --- 评审批次 ---
+
+    def idea_batch_create(self, data: dict) -> int:
+        """新建一批（底稿快照进 base_content，非空）。返回批次 id。"""
+        allowed = {k: _json_or_text(k, v) for k, v in data.items() if k in _IDEA_BATCH_WRITE}
+        allowed.setdefault("base_content", "")
+        ts = db.now()
+        cols = list(allowed.keys()) + ["created_at", "updated_at"]
+        params = list(allowed.values()) + [ts, ts]
+        cur = self._exec(
+            f"INSERT INTO idea_batches({','.join(cols)}) VALUES({','.join('?' * len(cols))})", params)
+        return int(cur.lastrowid or 0)
+
+    def idea_batch_update(self, batch_id: int, **kw) -> None:
+        data = {k: _json_or_text(k, v) for k, v in kw.items() if k in _IDEA_BATCH_WRITE}
+        if not data:
+            return
+        sets = ", ".join(f"{k}=?" for k in data)
+        self._exec(f"UPDATE idea_batches SET {sets}, updated_at=? WHERE id=?",
+                   list(data.values()) + [db.now(), int(batch_id)])
+
+    def idea_batch_get(self, batch_id: int) -> dict | None:
+        return self._one("SELECT * FROM idea_batches WHERE id=?", (int(batch_id),))
+
+    def idea_batch_latest(self, project_uuid: str, status: str = "proposed") -> dict | None:
+        """该项目最近一批（默认只看待吸收的）。页面重进时用它恢复上次的提案。"""
+        return self._one(
+            "SELECT * FROM idea_batches WHERE project_uuid=? AND status=? ORDER BY id DESC LIMIT 1",
+            (str(project_uuid), str(status)))
+
+    # --- 每官条目 ---
+
+    def idea_items_add(self, batch_id: int, items: list[dict]) -> list[int]:
+        """批量写入条目（一位官一次）。返回写入的 id 列表。"""
+        ids: list[int] = []
+        ts = db.now()
+        for it in items or []:
+            data = {k: _json_or_text(k, v) for k, v in (it or {}).items() if k in _IDEA_ITEM_WRITE}
+            if not data:
+                continue
+            cols = ["batch_id"] + list(data.keys()) + ["created_at"]
+            params = [int(batch_id)] + list(data.values()) + [ts]
+            cur = self._exec(
+                f"INSERT INTO idea_items({','.join(cols)}) VALUES({','.join('?' * len(cols))})", params)
+            ids.append(int(cur.lastrowid or 0))
+        return ids
+
+    def idea_items(self, batch_id: int) -> list[dict]:
+        return self._rows("SELECT * FROM idea_items WHERE batch_id=? ORDER BY id", (int(batch_id),))
+
+    def idea_items_by_project(self, project_uuid: str, *, exclude_batch_id: int = 0,
+                              limit: int = 80) -> list[dict]:
+        """本书以前各批提过的点子（跨批避重，2026-11-25）。
+
+        只取有正文的条目（失败的官留下的空壳行不算）；最新的在前。
+        """
+        if not project_uuid:
+            return []
+        return self._rows(
+            "SELECT i.* FROM idea_items i JOIN idea_batches b ON i.batch_id=b.id "
+            "WHERE b.project_uuid=? AND i.batch_id<>? AND i.card_json<>'{}' "
+            "ORDER BY i.id DESC LIMIT ?",
+            (str(project_uuid), int(exclude_batch_id or 0), max(1, int(limit))))
+
+    def idea_item_update(self, item_id: int, **kw) -> None:
+        data = {k: _json_or_text(k, v) for k, v in kw.items() if k in _IDEA_ITEM_WRITE}
+        if not data:
+            return
+        sets = ", ".join(f"{k}=?" for k in data)
+        self._exec(f"UPDATE idea_items SET {sets} WHERE id=?", list(data.values()) + [int(item_id)])
+
+    def idea_items_clear(self, batch_id: int, officer_id: str = "") -> int:
+        """单官重跑前清掉该官旧条目；officer_id 空 = 清整批。返回删除条数。"""
+        if officer_id:
+            cur = self._exec("DELETE FROM idea_items WHERE batch_id=? AND officer_id=?",
+                             (int(batch_id), str(officer_id)))
+        else:
+            cur = self._exec("DELETE FROM idea_items WHERE batch_id=?", (int(batch_id),))
+        return cur.rowcount or 0
 
     # ---------- 维护 ----------
 

@@ -20,12 +20,28 @@ from . import db
 from .global_store import GlobalStore, GLOBAL_SETTING_KEYS
 from .outline_fields import effective_field_defs
 from .chapter_outline import legacy_outline_text
+from .dual_rules import chapter_split_block_reason, normalize_book_title
 from .recall import norm as lore_norm
 
 # 章节状态机
 CHAPTER_STATUSES = ["未规划", "有大纲", "有细纲", "写作中", "已完成", "已归档", "已锁定"]
 BLOCK_STATUSES = ["未生成", "已生成", "已确认"]
 TEXT_STATUSES = ["草稿", "已接受", "已锁定"]
+
+# 拆章守卫：一次取齐下游是否已有工作成果（细纲/正文草稿/分批/记忆）。
+# 展示与落库共用同一条 SQL，避免 UI 显示可拆、事务里才拒绝。
+_SPLIT_GUARD_SQL = (
+    "SELECT c.*,"
+    " (SELECT COUNT(*) FROM scene_blocks b WHERE b.chapter_id=c.id) AS block_count,"
+    " (SELECT COUNT(*) FROM text_blocks t WHERE t.chapter_id=c.id) AS text_count,"
+    " (SELECT COUNT(*) FROM text_blocks t WHERE t.chapter_id=c.id AND t.status!='草稿') AS done_count,"
+    " (SELECT COUNT(*) FROM prose_batches pb WHERE pb.chapter_id=c.id)"
+    " + (SELECT COUNT(*) FROM rewrite_batches rb WHERE rb.chapter_id=c.id) AS batch_count,"
+    " (SELECT COUNT(*) FROM memory_snapshots s WHERE s.chapter_id=c.id) AS mem_count,"
+    " (SELECT version FROM memory_snapshots s WHERE s.chapter_id=c.id AND s.stale=0"
+    " ORDER BY s.version DESC LIMIT 1) AS mem_version"
+    " FROM chapters c WHERE c.id=?"
+)
 
 # 设定分类（修订版精简：角色/地点/物品/术语）
 LORE_CATEGORIES = ["角色", "地点", "物品", "术语"]
@@ -428,6 +444,7 @@ class ProjectStore(QObject):
     texts_changed = Signal(int)
     volumes_changed = Signal()
     synopsis_changed = Signal()
+    title_changed = Signal()
 
     def __init__(self, folder: str, global_store: GlobalStore | None = None):
         super().__init__()
@@ -561,10 +578,53 @@ class ProjectStore(QObject):
 
     @property
     def title(self) -> str:
+        """书名（显示/导出统一入口）：`meta.book_title` 优先，回落项目名。
+
+        `meta.project_title` 是建项目时起的名字，同时是云同步 uuid 的
+        身份种子（`project_uuid_of(project_title, created_at)`）——**改名只许
+        写 `book_title`**，这里只读、绝不回写 project_title。
+        """
+        rows = self._rows(
+            "SELECT key, value FROM meta WHERE key IN ('book_title','project_title')")
+        meta = {r["key"]: r["value"] for r in rows}
+        return (normalize_book_title(meta.get("book_title", ""))
+                or (meta.get("project_title") or "").strip()
+                or "未命名作品")
+
+    @property
+    def project_title(self) -> str:
+        """建项目名 / 云同步身份种子（不要拿来当书名显示）。"""
         return self.get_meta("project_title", "未命名作品")
 
     def set_title(self, title: str):
+        """只写项目名（仅新建项目用）；改名请走 `set_book_title`。"""
         self.set_meta("project_title", title)
+
+    def set_book_title(self, title: str) -> bool:
+        """写书名；显示名真的变了才发 `title_changed`（首页/窗口标题据此刷新）。"""
+        old = self.title
+        self.set_meta("book_title", normalize_book_title(title))
+        if self.title != old:
+            self.title_changed.emit()
+            return True
+        return False
+
+    def project_uid(self) -> str:
+        """项目身份（跨书关联用，2026-11-24 点子库）。
+
+        `meta.project_uuid` 优先；没有就按云同步**同一口径**现算
+        （`sha1(项目名|建库时间)[:16]`，见 sync_engine.project_uuid_of）。
+
+        **刻意不写回**：uuid 由云同步在绑定那次写入，这里只读——两处抢着写会让
+        「同一本书」在两端算出不同身份。身份种子必须是 `meta.project_title`
+        （建项目名），**绝不能跟 `store.title` 走**：书名（book_title）改名
+        不能等于换一本书，否则点子库的历史批次/卡片会全部失联。
+        """
+        uid = self.get_meta("project_uuid", "")
+        if uid:
+            return uid
+        raw = (self.project_title + "|" + self.get_meta("created_at", "")).encode("utf-8")
+        return hashlib.sha1(raw).hexdigest()[:16]
 
     # ---------- 项目设置 ----------
     # 破甲/生成偏好等工具设置键（GLOBAL_SETTING_KEYS）已全局共享（2026-08-08），
@@ -671,6 +731,12 @@ class ProjectStore(QObject):
 
     def set_jailbreak_completion_guard(self, enabled: bool):
         self.gstore.set_jailbreak_completion_guard(enabled)
+
+    def get_jailbreak_memory_pusher(self) -> bool:
+        return self.gstore.get_jailbreak_memory_pusher()
+
+    def set_jailbreak_memory_pusher(self, enabled: bool):
+        self.gstore.set_jailbreak_memory_pusher(enabled)
 
     # ---- 破甲·由模型档案直接选择（2026-09-10 取代旧的「按模型自动匹配」） ----
 
@@ -1788,6 +1854,83 @@ class ProjectStore(QObject):
         self._exec("UPDATE chapters SET deleted=1, deleted_at=? WHERE id=?", (db.now(), chapter_id))
         self.mark_stale_from(chapter_id)
         self.chapters_changed.emit()
+
+    def split_chapter_block_reason(self, chapter_id: int) -> str:
+        """本章能否拆章（空串=可拆）。UI 与 split_chapter 共用同一判据。"""
+        row = self._one(_SPLIT_GUARD_SQL, (chapter_id,))
+        if not row:
+            return "章节已不存在"
+        return chapter_split_block_reason(row)
+
+    def split_chapter(self, chapter_id: int, parts: list[dict]) -> list[dict]:
+        """按序号点把一章拆成多章：原章保留第一段，其余插入其后。
+
+        parts = [{"title": str, "content": str}, ...]，至少两段。只允许
+        「还没往下游走」的章（判据见 dual_rules.chapter_split_block_reason）；
+        事务内完成插入、全书存活章 order_index 重排（后续卷自动顺延）与
+        拆章位置之后已归档快照的过期标记，提交后发一次 chapters_changed。
+        """
+        if not isinstance(parts, list) or len(parts) < 2:
+            raise ValueError("拆章至少需要两段内容")
+        cleaned: list[dict] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ValueError("拆章数据格式不正确")
+            title = str(part.get("title") or "").strip() or "未命名章节"
+            content = str(part.get("content") or "").strip()
+            if not content:
+                raise ValueError("拆章结果里有空章节，已取消")
+            cleaned.append({"title": title, "content": content})
+
+        new_ids: list[int] = []
+        with self._transaction():
+            row = self.conn.execute(_SPLIT_GUARD_SQL, (chapter_id,)).fetchone()
+            if not row:
+                raise ValueError("章节已不存在")
+            chapter = dict(row)
+            reason = chapter_split_block_reason(chapter)
+            if reason:
+                raise ValueError(reason)
+
+            old_rows = self.conn.execute(
+                "SELECT id FROM chapters WHERE deleted=0 ORDER BY order_index, id"
+            ).fetchall()
+            old_ids = [int(r["id"]) for r in old_rows]
+            try:
+                pos = old_ids.index(int(chapter_id))
+            except ValueError:
+                raise ValueError("章节已不存在")
+
+            now = db.now()
+            volume_id = chapter.get("volume_id")
+            target_words = _to_int(chapter.get("target_words"), 3000)
+            first = cleaned[0]
+            self.conn.execute(
+                "UPDATE chapters SET title=?, outline_content=?, outline_draft=?,"
+                " status='有大纲', outline_refined=0, outline_locked=0, updated_at=?"
+                " WHERE id=?",
+                (first["title"], first["content"], first["content"], now, chapter_id))
+            for part in cleaned[1:]:
+                cur = self.conn.execute(
+                    "INSERT INTO chapters(order_index,volume_id,status,title,target_words,"
+                    " outline_content,outline_draft,outline_refined,outline_locked,"
+                    " created_at,updated_at) VALUES(0,?,?,?,?,?,?,0,0,?,?)",
+                    (volume_id, "有大纲", part["title"], target_words,
+                     part["content"], part["content"], now, now))
+                new_ids.append(int(cur.lastrowid))
+
+            ordered = old_ids[:pos] + [int(chapter_id)] + new_ids + old_ids[pos + 1:]
+            for order_index, cid in enumerate(ordered, start=1):
+                self.conn.execute("UPDATE chapters SET order_index=? WHERE id=?",
+                                  (order_index, cid))
+            # 拆章位置之后的已归档章：快照标记过期（新插入的两段没有快照）。
+            self.conn.execute(
+                "UPDATE memory_snapshots SET stale=1 WHERE chapter_id IN"
+                " (SELECT id FROM chapters WHERE deleted=0 AND order_index>?)",
+                (pos + 1,))
+        self.chapters_changed.emit()
+        created = [self.get_chapter(cid) for cid in [int(chapter_id)] + new_ids]
+        return [c for c in created if c]
 
     def restore_chapter(self, chapter_id: int):
         """从回收站恢复；快照取消过期标记（中间章恢复后仍可能需重归档）。"""
@@ -3645,12 +3788,16 @@ class ProjectStore(QObject):
         实现在模块级 `merge_table_copy`，因为全局库 app.db 要走同一条路。
         返回 {ok, reason, tables, schema}
         """
+        old_title = self.title
         with self._lock:
             res = merge_table_copy(self.conn, src_path, self.SYNC_SKIP_TABLES,
                                    int(db.SCHEMA_VERSION))
         if res.get("ok"):
             self._write_seq += 1
             self._last_write_at = db.now()
+            # 另一台设备改了书名（meta.book_title 随表级替换进来）→ 本机窗口/首页也要刷新
+            if self.title != old_title:
+                self.title_changed.emit()
         return res
 
     def close(self):

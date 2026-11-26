@@ -578,6 +578,7 @@ class WritingPage:
     # =====================================================
 
     def _synopsis_view(self) -> ft.Control:
+        from app.core.dual_rules import synopsis_version_label
         store = self.session.store
         s = store.current_synopsis()
         locked = bool(s.get("is_locked")) if s else False
@@ -585,8 +586,13 @@ class WritingPage:
         chain_alive = self._batch_no > 0
         content = ((self._batch_partial or "").strip() if chain_alive
                    else ((s.get("content") or "").strip() if s else ""))
+        # 页头显示书名（= 总纲名 = 小说名，唯一读点 store.title）+ 中文版次；
+        # 版次只进页头/历史，不写进书名本身（与桌面同口径）。
+        head_title = f"《{store.title}》"
+        if s and s.get("version"):
+            head_title += f" · 当前 {synopsis_version_label(int(s['version']))}"
         head = ft.Row([
-            ft.Text("故事总纲", size=17, weight=ft.FontWeight.BOLD, expand=True),
+            ft.Text(head_title, size=17, weight=ft.FontWeight.BOLD, expand=True),
             ft.Chip(ft.Text("已锁定" if locked else "未锁定"),
                     bgcolor=ft.Colors.with_opacity(0.15, ft.Colors.TEAL if locked
                                                    else ft.Colors.GREY)),
@@ -666,18 +672,21 @@ class WritingPage:
             if not text.strip():
                 toast(self.page, "总纲为空", error=True)
                 return
-            title = (text.strip().splitlines() or [""])[0].lstrip("# ").strip()[:30]
-            store.save_synopsis(text.strip(), title, lock=False)
+            # 书名不在正文里取（第一行是「## 整体层」这类结构行）；
+            # 书名走 store.set_book_title，这里只存正文，书名保持不变。
+            store.save_synopsis(text.strip(), store.title, lock=False)
             toast(self.page, "已保存为新版本")
             self.refresh()
-        self._text_dialog("编辑总纲", "总纲内容（第一行将作为标题）", value, on_ok=_save)
+        self._text_dialog("编辑总纲", "总纲内容（书名不受影响，只改正文）",
+                          value, on_ok=_save)
 
     def _syn_lock(self, e=None, content: str = "", title: str = ""):
         """锁定总纲并导入分卷（换纲判断与桌面版同款）。"""
         store = self.session.store
         s = store.current_synopsis()
         content = content or (s.get("content") or "")
-        title = title or (s.get("title") or "")
+        # 书名一律 store.title（= 总纲名 = 小说名）；旧版传进来的 title 忽略
+        title = store.title
         from app.core.pipeline import Pipeline
         parsed = Pipeline.parse_synopsis_volumes(content)
         volumes = parsed.get("volumes") or []
@@ -1160,7 +1169,12 @@ class WritingPage:
         radio_group = ft.RadioGroup(
             value="0",
             content=ft.Column([
-                ft.Radio(value=str(i), label=f"候选{i + 1}：{c.get('title', '')}")
+                # 单方案化的候选标题是空的（H1 只写「# 方案一」）：
+                # 有书名就显示「书名《…》」，没有就写「书名不变」，别显示空白
+                ft.Radio(value=str(i), label=
+                         f"候选{i + 1}：" + (f"书名《{c.get('title')}》"
+                                             if (c.get("title") or "").strip()
+                                             else "书名不变"))
                 for i, c in enumerate(cands)
             ], scroll=ft.ScrollMode.AUTO, height=120 if len(cands) > 2 else None))
 
@@ -1212,7 +1226,8 @@ class WritingPage:
         if not content:
             toast(self.page, "请先保存一版总纲再迭代", error=True)
             return
-        title = s.get("title") or ""
+        # 书名取 store.title（唯一读点），不取 synopsis 历史快照里的旧标题
+        title = store.title
         fb_field = ft.TextField(label="修改意见", multiline=True, min_lines=2, max_lines=4,
                                 hint_text="方向、增删内容、换文风、改结局…")
 
@@ -1233,14 +1248,12 @@ class WritingPage:
 
     def _do_syn_iterate(self, title: str, content: str, fb: str):
         from app.core.pipeline import Pipeline
-        from app.core.task_templates import render as render_task, single_plan_task
+        from app.core.task_templates import render_synopsis_iter_task, synopsis_current
         store = self.session.store
-        current = f"标题：{title}\n{content}"
-        # 默认只出 1 个修订方案（2026-11-11 与桌面同口径）：单版改得更到位，
-        # 不满意直接重新生成；n=1 时做单方案化，压住角色提示词里的「每个候选」。
-        task = render_task("synopsis_iter", store, n=1, current=current, feedback=fb)
-        task = single_plan_task(task, heading="# 方案一：方案标题", noun="修订方案",
-                                detail="标题下分【迭代评估】【修订内容】两段写，")
+        # 底稿首行带书名（书名 = 总纲名，AI 要能看见当前书名再决定改不改）；
+        # 任务指令走共享出口，heading / 单方案约束与桌面、点子吸收完全一致。
+        current = synopsis_current(store.title, content)
+        task = render_synopsis_iter_task(store, 1, current=current, feedback=fb)
         close_running = None
 
         def on_started(tk):
@@ -1283,8 +1296,10 @@ class WritingPage:
         草稿保存成功后按改动卷号触发切章接力（_try_relay）；锁定链路不接力
         （锁定内容有变化时会清空重建旧分卷，接力没有意义）。
         """
+        from app.core.dual_rules import normalize_book_title, synopsis_version_label
         from app.core.iter_review import (apply_synopsis_iter_patch,
-                                          looks_like_full_synopsis, parse_iter_review)
+                                          looks_like_full_synopsis, parse_iter_review,
+                                          parse_iter_title)
         store = self.session.store
         note = ""
         if iter_base:
@@ -1294,14 +1309,15 @@ class WritingPage:
                 # 片段（只剩修订小节/少数卷）绝不能当全文写库——那正是「没修改的
                 # 部分全消失」的根因（桌面 2026-11-09 老板实测，勿放宽成静默降级）。
                 if not looks_like_full_synopsis(content, iter_base):
-                    toast(self.page, f"候选「{title}」不是完整总纲（缺整体层或多数分卷），"
+                    toast(self.page, f"候选「{title or '修订版'}」不是完整总纲"
+                                     "（缺整体层或多数分卷），"
                                      "模型没按迭代协议输出；已拒绝写入以免丢失未修改内容。"
                                      "请重试迭代，或把完整总纲手动粘贴进来。", error=True)
                     return False
             else:
                 new, note = apply_synopsis_iter_patch(iter_base, review)
                 if new is None:
-                    toast(self.page, f"候选「{title}」增量合成失败，整批拒绝：{note}"
+                    toast(self.page, f"候选「{title or '修订版'}」增量合成失败，整批拒绝：{note}"
                                      "（底稿保持不变）", error=True)
                     return False
                 if note == "noop":
@@ -1310,11 +1326,25 @@ class WritingPage:
                     return False
                 content = new
                 note = f"（增量合成：{note[3:]}）"
+        # 书名裁决（对齐桌面 2026-11-25）：迭代链路只认评估里的「书名：修改为《…》」，
+        # 不认 H1 方案标题（那是「# 方案一」，AI 自拟的营销名一律不采纳）。
+        # 非迭代链路（首次生成）才用候选自带的书名，且只在还没有书名时写。
+        if iter_base is not None:
+            new_title = normalize_book_title(parse_iter_title(content)) or store.title
+            if new_title != store.title:
+                store.set_book_title(new_title)
+        else:
+            cand = normalize_book_title(title)
+            if cand and not (store.get_meta("book_title", "") or "").strip():
+                store.set_book_title(cand)
+        title = store.title
         if lock:
-            self._syn_lock(content=content, title=title)
+            self._syn_lock(content=content)
             return True
         store.save_synopsis(content, title, lock=False)
-        toast(self.page, f"已保存候选「{title}」为新版本{note}")
+        saved = store.current_synopsis() or {}
+        version_label = synopsis_version_label(int(saved.get("version") or 0))
+        toast(self.page, f"已保存为{version_label}（书名《{title}》）{note}")
         self.refresh()
         # 切章接力（对齐桌面 2026-11-06）：迭代改动了哪些『分卷N』，就问要不要
         # 用同一条修改意见逐卷迭代这些卷的章节切分

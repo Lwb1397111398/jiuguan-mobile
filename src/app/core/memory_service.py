@@ -13,6 +13,7 @@ from .diagnostics import record_issue, clear_issue
 from .embedding import embed_texts, load_embed_config
 from .jsonx import extract_json, find_field
 from .pipeline import Pipeline
+from .quality_gate import describe_json_issue, json_task_issue
 from .store import (ProjectStore, new_character_card, sync_dead_flags, _to_bool_dead,
                     detect_deaths_in_prose)
 from .task_templates import render as render_task
@@ -253,6 +254,21 @@ class MemoryService:
                         "error": r.get("error") or "已停止"}
             if not r["ok"]:
                 return r
+            # 先归因「重试也没用」的失败（2026-11-25）：平台审核掐断 / 渠道拦截 /
+            # 模型拒答时，返回体仍是 status=ok + 一段 40 来字的拒绝说明——旧代码把它
+            # 丢给 JSON 解析，白转 memory_retries 次（同报文必再被拦），最后报成
+            # 「请检查模型是否支持 JSON 输出」，把老板往错误方向带（实验室项目
+            # 日志 46-63：4 连发 content_filter，全被当解析失败）。
+            issue = json_task_issue("memory", r.get("text") or "", r)
+            if issue and issue.get("fatal"):
+                return {"ok": False, "error": describe_json_issue(issue),
+                        "code": issue.get("code") or "",
+                        "fatal": True,
+                        "refused": bool(issue.get("refused")),
+                        "safety_blocked": bool(issue.get("safety_blocked")),
+                        "finish_reason": issue.get("finish_reason") or "",
+                        "text": r.get("text") or "",
+                        "log_id": r.get("log_id")}
             diff, err = self.parse_extract_result(r["text"], prev_state, allow_empty=allow_empty)
             if err:
                 last_err = err
@@ -851,12 +867,24 @@ class MemoryService:
                               stop_event=stop_event)
         if not r["ok"]:
             ch = self.store.get_chapter(chapter_id) or {}
+            # 审核/拒答类失败与「JSON 写坏了」的处置完全不同：前者换渠道/档案才可能
+            # 过，后者要多给几次机会。hint 必须跟着分开，否则老板照旧提示反复重试。
+            audited = bool(r.get("safety_blocked")) or (r.get("code") or "") in (
+                "safety_blocked", "upstream_blocked", "refusal", "blocked_output")
             record_issue("auto_archive",
                          "自动归档失败",
                          f"第{ch.get('order_index', '?')}章：{r.get('error', '提取失败')}"[:400],
-                         hint="可在「记忆」页手动归档该章；成功归档后本提醒自动消失。",
+                         hint=("本章正文触发了审核/拒答：请换渠道或换记忆模型档案后重新归档"
+                               "（同一份报文重试无效）；也可在「记忆」页手动归档。"
+                               if audited else
+                               "可在「记忆」页手动归档该章；成功归档后本提醒自动消失。"),
                          project=project)
-            return {"ok": False, "error": r.get("error", "提取失败")}
+            return {"ok": False, "error": r.get("error", "提取失败"),
+                    "code": r.get("code") or "",
+                    "safety_blocked": bool(r.get("safety_blocked")),
+                    "refused": bool(r.get("refused")),
+                    "finish_reason": r.get("finish_reason") or "",
+                    "stopped": bool(r.get("stopped"))}
         diff = r["diff"]
         # default_off（程序备用检测项）不自动采纳：没有人工核对，宁可不标死
         verdicts = {it["key"]: {"action": "accept", "new": it["new"]}
@@ -974,7 +1002,15 @@ class MemoryService:
             # 空差异时沿用原快照摘要/事件，仅刷新基准（跳过确认弹窗）
             r = self.extract_diff(ch["id"], allow_empty=True)
             if not r["ok"]:
-                return {"ok": False, "count": done, "error": f"第{ch['order_index']}章提取失败：{r['error']}"}
+                # 带出失败代码与审核标记：整条重归档链已中断，UI 要能说明是「被拦」
+                # 还是「JSON 写坏」，否则老板只会看到「第 N 章提取失败」。
+                return {"ok": False, "count": done,
+                        "error": f"第{ch['order_index']}章提取失败：{r['error']}",
+                        "code": r.get("code") or "",
+                        "safety_blocked": bool(r.get("safety_blocked")),
+                        "refused": bool(r.get("refused")),
+                        "finish_reason": r.get("finish_reason") or "",
+                        "failed_chapter": ch["id"]}
             diff = r["diff"]
             if not diff.get("items") and not diff.get("summary") and not diff.get("events"):
                 snap = self.store.latest_memory_snapshot_row(ch["id"])

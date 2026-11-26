@@ -21,6 +21,7 @@ from .completeness import (END_PUNCTUATION, TAIL_DECOR, detail_complete,
                            numbered_max_index, outline_complete, prose_complete,
                            synopsis_complete, volume_complete)
 from .draft_check import draft_enabled_for, DRAFT_EXTRA_TOKENS
+from .dual_rules import normalize_book_title
 from .endmark import end_mark_enabled, strip_end_mark, strip_inline_end_marks
 from .jsonx import (extract_json, extract_json_list, find_field, find_any_field,
                     find_any_list, find_any_key, strip_fences, json_region)
@@ -3340,7 +3341,8 @@ class Pipeline:
     def run(self, role: str, context: dict, task_instruction: str,
             stream: bool = False, on_chunk=None, stop_event=None,
             max_tokens: int | None = None, on_thinking=None,
-            use_cache: bool = False, continue_round: bool = False) -> dict:
+            use_cache: bool = False, continue_round: bool = False,
+            profile_override: dict | None = None) -> dict:
         """统一执行一次生成：组装→调用→记日志。任何错误都返回 error dict（不抛异常）。
 
         温度唯一来源是角色路由（模型档案温度已退役）：路由温度 -1 = 默认档，
@@ -3360,6 +3362,11 @@ class Pipeline:
         上轮思考。仅此一轮把模型档案的 reasoning_mode 临时覆盖成 low（照着已有
         思路写、不再深入思考），开关 continue_low_thinking 可整体关掉。
         默认 False → 所有既有调用方零回归。
+
+        profile_override（2026-11-24）：本次改走指定档案，不用角色路由绑定的那个
+        （点子工作台的「吸收重写模型可选」用）。只覆盖 profile，**路由本身仍然要过**
+        ——温度取路由温度、备用渠道链按新档案重算，其余行为一字不变。
+        角色没绑模型但给了 override 时也能跑（温度退默认档）；默认 None 零回归。
         """
         t0 = time.time()
         build = None
@@ -3379,7 +3386,15 @@ class Pipeline:
                 and str(context.get("extra") or "").startswith(REFUSAL_RETRY_EXTRA)):
             context = {**context, "protocol_stack": True}
         try:
-            route, profile = self._route_profile(role)
+            try:
+                route, profile = self._route_profile(role)
+            except ApiError:
+                if not profile_override:
+                    raise
+                # 给了覆盖档案：角色没绑模型也允许跑（温度退默认档，不发 temperature）
+                route, profile = {"role": role, "name": role, "temperature": -1}, {}
+            if profile_override:
+                profile = dict(profile_override)
             temperature = context.get("temperature")
             if temperature is None:
                 temperature = self._route_temperature(route)
@@ -4630,7 +4645,11 @@ class Pipeline:
                 if _is_noise_title(title):
                     continue  # 思考/说明类段头不是候选方案
                 name = _split_title_name(title)
-                cands.append({"title": name or title, "content": body})
+                # 2026-11-25：`# 方案一` 这类没有冒号的 H1，冒号后的「方案一」不存在，
+                # `_split_title_name` 会原样返回「方案一」；归一后是占位名就置空，
+                # 让上层明确知道「这一版没给书名」（别拿「方案一」当书名写库）。
+                name = normalize_book_title(name) if name else ""
+                cands.append({"title": name, "content": body})
             if cands:
                 return cands, None
         if _looks_json(text):

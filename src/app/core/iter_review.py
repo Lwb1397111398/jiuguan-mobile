@@ -104,11 +104,82 @@ def is_noop_body(body: str) -> bool:
     return (not s) or s.strip("*# ：:、") in _ITER_NOOP_WORDS
 
 
+# 书名评估行（2026-11-25）：【迭代评估】第一行必须写
+# 「书名：保留 + 理由」或「书名：修改为《新名》 + 理由」。只认独占一行，
+# 正文/理由句子里出现的「书名：」不算（防把正文当改名提议）。
+_ITER_TITLE_LINE_RE = re.compile(
+    r"^[ \t]*(?:[-*•·]\s*)?(?:书名|作品名)(?:评估)?[ \t]*[：:][ \t]*(.+?)[ \t]*$")
+_ITER_TITLE_KEEP_WORDS = ("保留", "保持", "维持", "不改", "不变", "沿用",
+                          "无需修改", "无需调整", "keep")
+_ITER_TITLE_UPDATE_RE = re.compile(
+    r"(?:修改为|改为|改成|重命名为|更名为|换成)\s*[：:]?\s*[《「『“\"']?\s*"
+    r"([^》」』”\"'\n，,。；;（()]{1,40})")
+
+
+def _title_proposal_of(rest: str) -> str | None:
+    """从书名评估行剩余文本判定新书名：「保留」→ None；「修改为《X》」→ X。
+
+    动作词按「行内最早出现」判定（与 _iter_action_of 同口径）：理由里写
+    「保留原名也可以」不会把前面的「修改为《X》」翻成保留。取不到 → None。
+    """
+    rest = (rest or "").strip()
+    if not rest:
+        return None
+    keep_pos = min((rest.find(w) for w in _ITER_TITLE_KEEP_WORDS
+                    if rest.find(w) >= 0), default=None)
+    update_m = _ITER_TITLE_UPDATE_RE.search(rest)
+    if keep_pos is not None and (update_m is None or keep_pos <= update_m.start()):
+        return None
+    if update_m:
+        name = update_m.group(1).strip().strip("《》「」『』“”\"'")
+        name = name.rstrip("。！？；，、：·…—~～ \t")
+        return name or None
+    if keep_pos is None:
+        # 「书名：《X》」这种只给书名号、没写动作词的形态：当改名提议
+        m = re.search(r"《([^》]{1,40})》", rest)
+        if m:
+            return m.group(1).strip() or None
+    return None
+
+
+def _iter_review_zone(text: str) -> str | None:
+    """取【迭代评估】段（到【修订内容】或下一个标题行为止）；没有标记 → None。"""
+    text = (text or "").strip()
+    if not text:
+        return None
+    m = _ITER_REVIEW_MARK_RE.search(text)
+    if not m:
+        return None
+    after = text[m.end():]
+    mb = _ITER_BODY_MARK_RE.search(after)
+    if mb:
+        return after[:mb.start()]
+    title_m = _MD_ANY_TITLE_LINE_RE.search(after)
+    return after[:title_m.start()] if title_m else after
+
+
+def parse_iter_title(text: str) -> str | None:
+    """读迭代输出的书名提议：新书名，或 None（保留/没写/正文里的不算）。
+
+    独立于 `parse_iter_review`：模型漏写整体层/分卷评估行时，review 会返回
+    None 走整份覆盖判定，但书名提议仍然有效——只要它写在评估区里。
+    """
+    zone = _iter_review_zone(text)
+    if zone is None:
+        return None
+    for line in zone.splitlines():
+        m = _ITER_TITLE_LINE_RE.match(line)
+        if m:
+            return _title_proposal_of(m.group(1))
+    return None
+
+
 def parse_iter_review(text: str) -> dict | None:
-    """解析迭代增量化输出（【迭代评估】清单 + 【修订内容】段）→ {items, body}。
+    """解析迭代增量化输出（【迭代评估】清单 + 【修订内容】段）→ {items, body, title}。
 
     items 每项 {key, kind, no, action, reason}：kind ∈ overview/volume/chapter，
     action ∈ keep/update；reason = 剥动作词后的剩余文本。
+    title = 评估区里的书名提议（新书名或 None；「保留」/没写都是 None）。
     body = 【修订内容】标记之后到文本尾；模型漏写该标记时，评估区结束于第一个
     Markdown 标题行、其后为 body（宽松兜底）；再没有 → body=""。
     找不到【迭代评估】标记 → None（调用方降级走全量解析路径，功能不坏）。
@@ -122,6 +193,7 @@ def parse_iter_review(text: str) -> dict | None:
     after = text[m.end():]
     items: list[dict] = []
     body = ""
+    title_proposal: str | None = None
     mb = _ITER_BODY_MARK_RE.search(after)
     if mb:
         review_zone = after[:mb.start()]
@@ -134,6 +206,9 @@ def parse_iter_review(text: str) -> dict | None:
         else:
             review_zone = after
     for line in review_zone.splitlines():
+        tm = _ITER_TITLE_LINE_RE.match(line)
+        if tm and title_proposal is None:
+            title_proposal = _title_proposal_of(tm.group(1))
         lm = _ITER_LINE_KEY_RE.match(line)
         if not lm:
             continue
@@ -152,7 +227,7 @@ def parse_iter_review(text: str) -> dict | None:
                       "action": action, "reason": reason})
     if not items:
         return None
-    return {"items": items, "body": body}
+    return {"items": items, "body": body, "title": title_proposal}
 
 
 def match_iter_chapters(parsed: list[dict], own: list[dict]) -> tuple[list[dict], list[dict]]:

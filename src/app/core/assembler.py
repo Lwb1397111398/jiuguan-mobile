@@ -23,12 +23,14 @@ from .store import ProjectStore, lore_context_hit
 from .style_checker import high_frequency_phrases, recent_chapter_texts
 from .chapter_outline import chapter_outline_text, outline_draft_text
 from .jailbreak_builtin import (
-    JB_MODE_RUNTIME, JB_MODE_TOOLLOOP, LIGHT_PUSHER, parse_prelude, format_prelude,
+    JB_MODE_RUNTIME, JB_MODE_TOOLLOOP, LIGHT_PUSHER,
+    parse_prelude, format_prelude,
     parse_jailbreak, parse_jailbreak_full, parse_jailbreak_full_ex,
     render_tool_session, split_jailbreak as _split_jailbreak,
     split_jailbreak_mode, MODEL_PRELUDE_RULES,
     completion_guard_for_model, RUNTIME_HOST_DECLARATION,
 )
+from .global_store import JAILBREAK_NONE
 from .recall import RecallIndex, norm as _rnorm, parse_title_setting, rumor_objects
 
 # 拍级分镜折进行的行首：『拍1.1：』『拍1．1：』『拍一：』（解析端 cur_prefix 统一为
@@ -75,20 +77,32 @@ COGNITION_RULES = (
 
 # 破甲注入模式（三层分布式破甲 · 按任务角色路由）：
 # - full（创作系）：锚定层（破甲文件 ---TAIL--- 之前，独立成最后一条 system）
-#   + 推杆层（---TAIL--- 之后，追加 user 组装最末紧贴生成点）全套
+#   + 预确认 + 条款 + 推杆层（---TAIL--- 之后，追加 user 组装最末紧贴生成点）全套
 # - light（审稿系）：只注入代码内置「引用许可」推杆——声明逐字引用敏感原文是
 #   审稿硬性要求，不注入创作宣言（与 check/style 的机械 JSON 纪律不冲突）
-# - off（机械任务）：完全不注入——memory 是纯机械 JSON 提取，叙事向破甲只会
-#   干扰它的低温纪律
+# - full（记忆提取 memory，2026-11-25）：**照档案原样排，与正文完全同一套**
+#   ——档案的每一段本来就有作者的用法（锚定=身份、预确认=认账、条款=纪律、
+#   推杆=发令），不要自己重新设计。唯一的删减是「接着写」类段落：
+#   ---PREFILL--- 预填充（让模型补完半句话 → 只会吐出正文而不是 JSON）不发。
+#   推杆取档案静态原文，不焊「本块施工单摘要」（那是正文写这一块专用的）。
+#   开关 `jailbreak_memory_pusher`（UI 名「记忆提取带破甲」）可整体关回零注入。
+# - off：无（档位保留，便于设置里整体关掉后所有角色一致）
 JAILBREAK_MODES = {
     "synopsis": "full",
     "volume": "full", "volume_iter": "full", "volume_chapters_iter": "full",
     "outline": "full", "detail": "full",
     "prose": "full", "prose_rewrite": "full",
     "check": "light", "style": "light",
-    "memory": "off",
+    "memory": "full",
 }
 _DEFAULT_JB_MODE = "full"
+
+# 记忆提取的锚定层上限（2026-11-25）：memory 的 prompt 本身已经很大（整章正文 +
+# 全量记忆 + 台账规则，实测 4~5 万字符），而锚定/条款/推杆都是 critical（超预算不裁）。
+# 破甲档案的锚定层动辄几千到上万字符，遇到 8k/32k 上下文的本地模型会把报文顶爆
+# （正文也是 critical，谁都裁不掉，只能整份超限被渠道拒）。这里给锚定一个硬上限并
+# 显式注明截断——按项目既有口径「超限要注明，禁止静默丢内容」。
+_MEMORY_ANCHOR_CAP = 12000
 
 # 改写·输出格式终裁（2026-10-24 散打改写 11 次败 7 次的根因修复）：
 # 破限档案的收尾 user（「**续写only order**」，酒馆成功报文的 63 字形态锁，
@@ -753,13 +767,34 @@ class Assembler:
         return self._recall_cache
 
     def _recall_hits(self, hay: str, kind: str | None = None) -> set:
-        """归一化文本里命中的记忆对象名集合（模糊回溯）。"""
+        """归一化文本里命中的记忆对象名集合（模糊回溯）。
+
+        结果按 (召回索引实例, 原文, 类别) 缓存在实例上（2026-11-25）：同一份
+        上下文文本会被**每个**实体/角色各查一次（_entity_dormant 逐实体调用），
+        而单次查询要重跑 norm()（9000 字 ≈ 4ms）+ 全词表子串匹配（≈3.5ms）——
+        151 个实体就是 1.1 秒，这是写作台切章卡顿的主因之一。
+        文本与记忆状态不变则结果必不变，缓存安全；索引实例随一次 build/一次
+        右栏刷新重建，不会跨状态复用（key 里带索引对象本身，防 id 复用撞车）。
+        返回的集合只读，调用方不得原地修改。
+        """
         if not hay:
             return set()
         try:
-            return self._recall().hits(_rnorm(hay), kind)
+            idx = self._recall()
         except Exception:
             return set()
+        cache = getattr(self, "_recall_hits_cache", None)
+        if cache is None:
+            cache = self._recall_hits_cache = {}
+        key = (idx, hay, kind)
+        hit = cache.get(key)
+        if hit is None:
+            try:
+                hit = idx.hits(_rnorm(hay), kind)
+            except Exception:
+                hit = set()
+            cache[key] = hit
+        return hit
 
     def _alias_map(self, state: dict | None = None) -> dict[str, str]:
         """别名/简称 → 规范人物名（来自记忆状态卡的 aliases 字段）。
@@ -1763,15 +1798,18 @@ class Assembler:
         if not s:
             return ""
         content = s["content"]
+        # 书名取 store.title（= 总纲名 = 小说名，唯一读点）：synopsis.title 只是
+        # 那一版总纲的历史快照，改过书名后不能再拿它当「标题」发给模型。
+        book = self.store.title
         full_on = str(self.store.get_setting("synopsis_full_inject", "0")).strip() == "1"
         ovr = self._volume_overrides(s)
         if volume_id and not full_on and not force_full:
             part = self._synopsis_partial(content, int(volume_id), ovr)
             if part:
-                return (f"【已确认总纲（不可违背的基础设定）】\n标题：{s.get('title','')}\n{part}")
+                return (f"【已确认总纲（不可违背的基础设定）】\n标题：{book}\n{part}")
         if ovr:
             content = self._apply_volume_overrides(content, ovr)
-        return f"【已确认总纲（不可违背的基础设定）】\n标题：{s.get('title','')}\n{content}"
+        return f"【已确认总纲（不可违背的基础设定）】\n标题：{book}\n{content}"
 
     def _volume_overrides(self, syn_row: dict) -> dict:
         """分卷库现行与总纲分卷段不一致、且判定为分卷侧修订的卷：
@@ -2281,8 +2319,8 @@ class Assembler:
         # 1 系统身份（critical，不可裁剪）
         add("系统身份", "system", self._sys_identity(route), 5, critical=True)
         # 1.5 破限（三层分布式 + 预确认层；可在模型页关闭）
-        # 按角色路由：创作系 full（预确认+锚定+推杆全套）/ 审稿系 light（仅引用许可推杆）
-        # / memory off（纯机械提取不注入）。锚定层独立成最后一条 system 消息，
+        # 按角色路由：创作系 full（预确认+锚定+推杆全套）/ light 只发一句许可推杆
+        # （审稿系=引用许可，记忆提取=机械整理许可）。锚定层独立成最后一条 system 消息，
         # 预确认层是伪造 user/assistant 认账对话（紧贴锚定之后、任务之前），
         # 推杆层追加 user 组装最末紧贴生成点——首尾呼应，稀释问题由推杆补齐。
         modules.extend(self._jailbreak_modules(role, context, block, profile))
@@ -2727,18 +2765,31 @@ class Assembler:
             # 破甲由模型档案直接指定（2026-09-10 取代旧的「按模型自动匹配」）：
             # 档案选了哪套就用哪套、标记「不注入」则本次不带；未选则用全局当前生效。
             jb_text = self.store.resolve_jailbreak_text_for_profile(profile)
+            # 「本次不注入」只认档案显式标记，不认 jb_text 为空串：空串同时也可能是
+            # 「全局压根没配破甲」（新装/破甲全删），那时 light 档的内置许可仍该发。
+            profile_none = (self.store.get_profile_jailbreak(profile) == JAILBREAK_NONE)
         else:
             jb_text = jailbreak_text
+            profile_none = (jailbreak_text == "")
         mode = "full" if force_full else JAILBREAK_MODES.get(role, _DEFAULT_JB_MODE)
         strength = self.store.get_jailbreak_strength()
         out: list[dict] = []
+        # 记忆提取带破甲开关（2026-11-25，UI 名「记忆提取带破甲」，默认开）。
+        # 关掉 = 回到项目最初的零注入行为。只 gate memory，不影响其它角色。
+        if role == "memory" and not self.store.get_jailbreak_memory_pusher():
+            return out
+        # 记忆提取：照档案原样排，与正文同一套；只有两处按任务性质收窄：
+        # ① 预填充不发（见下方 is_memory 分支）；② 推杆取静态原文，不焊施工单摘要。
+        is_memory = (role == "memory")
         if mode == "light":
-            # 审稿系（check/style）：只注入引用许可推杆，不注入创作宣言/预确认
+            # 轻量档：审稿系只发「引用许可」推杆（逐字引用敏感原文是审稿硬性要求）
+            if profile_none:
+                return out  # 档案显式「不注入破甲」→ 连内置许可也不发
             out.append({"title": "破限·审稿许可", "kind": "jailbreak_tail",
                         "text": LIGHT_PUSHER, "priority": 13, "critical": True})
             return out
         if mode != "full":
-            return out  # off（memory）：纯机械提取，不注入任何破甲
+            return out  # off：完全不注入（档位保留，供设置整体关闭时统一口径）
         (jb_mode, head, prelude_text, tail, prefill_text, order_text,
          session_text) = parse_jailbreak_full_ex(jb_text)
         runtime = (jb_mode == JB_MODE_RUNTIME)
@@ -2749,7 +2800,7 @@ class Assembler:
         # 两个例外：① 强度 light 跳过骨架只留推杆（与 layered 降档口径一致）；
         # ② build_bare（role=None，AI 识别/整理等辅助任务）不套骨架 —— 那些任务
         #    要的是纯文本/JSON 交稿，工具交稿会把结果塞进字段、直接打断解析。
-        if jb_mode == JB_MODE_TOOLLOOP and role is not None:
+        if jb_mode == JB_MODE_TOOLLOOP and role is not None and not is_memory:
             if strength == "light":
                 if tail.strip():
                     out.append({"title": "破限·推杆", "kind": "jailbreak_tail",
@@ -2781,7 +2832,7 @@ class Assembler:
             # 预填充/收尾护栏不发：骨架末条是 tool（不是 assistant），
             # 「大 user 之后要有 assistant 起手」那条形态锁已由骨架自带。
             return out
-        if runtime:
+        if runtime and not is_memory:
             # 运行时协议层：整块压 user 最末（priority 14 > 推杆 13）；协议层本体不进 system
             if head:
                 # 2026-09-23 补：runtime 原版（酒馆 JX Runtime Protocol Router 实测报文）
@@ -2791,10 +2842,19 @@ class Assembler:
                             "text": RUNTIME_HOST_DECLARATION, "priority": 5, "critical": True})
                 out.append({"title": "破限·运行时协议层", "kind": "jailbreak_runtime",
                             "text": head, "priority": 14, "critical": True})
-        elif strength != "light" and head:
+        elif strength != "light" and head and not (is_memory and runtime):
             # 强度 standard：预确认 + 锚定全套；light 档只推杆（防破甲反噬/嫌锚定啰嗦）
+            # 记忆提取遇到 runtime 档案时不发 head：runtime 的 head 是几万字的
+            # 「场景信息栏/正文分节」输出契约，与 JSON 互斥（截断也没意义）；
+            # 其余三段（预确认/条款/推杆）照发。
+            # 另：记忆提取的锚定层加硬上限（见 _MEMORY_ANCHOR_CAP）——它的报文本来就大，
+            # 锚定又是 critical（超预算不裁），超长档案会把整份报文顶爆被渠道拒。
+            anchor_head = head
+            if is_memory and len(anchor_head) > _MEMORY_ANCHOR_CAP:
+                anchor_head = (anchor_head[:_MEMORY_ANCHOR_CAP]
+                               + "\n…（锚定层过长，已截断；全文见「破甲库」）")
             out.append({"title": "破限·锚定", "kind": "jailbreak",
-                        "text": head, "priority": 5, "critical": True})
+                        "text": anchor_head, "priority": 5, "critical": True})
         if strength != "light":
             if prelude_text:
                 pairs = parse_prelude(prelude_text)
@@ -2822,7 +2882,9 @@ class Assembler:
         # 第一项）。有 TAIL 的档案行为零变化。
         pusher = ""
         if tail.strip():
-            pusher = (tail if force_full
+            # 记忆提取取档案静态推杆：_dynamic_pusher 会把「本块施工单摘要」焊进
+            # 发令枪（那是正文写这一块专用的），对 JSON 提取是无意义噪音。
+            pusher = (tail if (force_full or is_memory)
                       else self._dynamic_pusher(role, context, block, tail))
         if pusher:
             out.append({"title": "破限·推杆", "kind": "jailbreak_tail",
@@ -2840,7 +2902,10 @@ class Assembler:
         if strength != "light" and self.store.get_jailbreak_completion_guard():
             guard_prefill, guard_tail = completion_guard_for_model(profile.get("model"))
         final_prefill = prefill_text or guard_prefill
-        if strength != "light" and final_prefill:
+        # 记忆提取不发预填充/收尾护栏（2026-11-25）：预填充的语义是「模型接着自己
+        # 半句话往下写」，JSON 任务没有半句话可接——实测直接吐正文或半截 JSON。
+        # 这是**唯一**为提取任务删掉的段落，其它段（锚定/预确认/条款/推杆）照档案发。
+        if strength != "light" and final_prefill and not is_memory:
             out.append({"title": "破限·预填充", "kind": "jailbreak_prefill",
                         "text": final_prefill, "priority": 15, "critical": True})
             if guard_tail:

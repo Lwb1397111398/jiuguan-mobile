@@ -19,6 +19,7 @@
 上游拦截 → 静默拒答 → 空输出 → 部分拒绝 → 拒答 → 破限失败信号 →
 字数下限 → 正文结尾未闭合 → 缺完成标志。
 """
+from .api import SAFETY_FINISH_REASONS, normalize_finish_reason
 from .pipeline import (detect_blocked_output, detect_partial_refusal,
                        detect_refusal, detect_unfinished, state_bar_started)
 
@@ -44,6 +45,19 @@ NO_END_MARK = "no_end_mark"
 
 ALL_CODES = (UPSTREAM_BLOCKED, SILENT_REFUSAL, EMPTY, PARTIAL_REFUSAL,
              REFUSAL, BLOCKED_OUTPUT, TOO_SHORT, UNFINISHED, NO_END_MARK)
+
+# ---------- JSON 任务（memory / check / style / ai_task）专用归因（2026-11-25）----------
+# 为什么单开一套、不套用 output_issue：JSON 任务的输出是结构化数据，
+# 字数下限 / 结尾标点 / 完成标志三道闸对它全是误判源；而 output_issue
+# **恰恰不判平台审核（safety_blocked）**——那正是记忆提取最常见的失败形态。
+# 这批代码的共同点：重试同一份报文必然再失败，上层要立刻停、别烧配额。
+SAFETY_BLOCKED = "safety_blocked"
+JSON_FATAL_CODES = frozenset({SAFETY_BLOCKED, UPSTREAM_BLOCKED,
+                              REFUSAL, BLOCKED_OUTPUT})
+
+# 拒答/拦截只在开头这么多字里找：模型拒答是把话写在开头；合法 JSON 的中后段
+# 出现「他无法回应」这类剧情引用不该被判成拒答。
+_JSON_FAIL_HEAD_CHARS = 800
 
 
 def _int(value, default: int = 0) -> int:
@@ -164,3 +178,71 @@ def describe_issue(issue: dict) -> str:
     if code == NO_END_MARK:
         return "输出末尾未检测到完成标志（疑似中途中断/未写完）"
     return "输出质量不合格"
+
+
+def json_task_issue(role: str, text: str, result: dict | None = None) -> dict | None:
+    """判一次 JSON 任务（记忆提取/审校/AI 辅助）的输出是不是「重试也没用」的失败。
+
+    返回 `None` = 没有可归因的问题（交给 JSON 解析与既有重试）；
+    否则返回 `{"code": ..., "fatal": bool, ...}`，`fatal=True` 表示同报文重试必再失败。
+
+    判定顺序即语义（不要调换）：
+    1. 平台审核（`safety_blocked` 或 `finish_reason` 属审核类）——这一层与管理层
+       破限无关，加推杆也过不去，只能换渠道/换档案/改手动；
+    2. 渠道输入端拦截（`upstream_blocked`）；
+    3. **JSON 形态短路**：正常给出 `{`/`[`/代码块开头 → 直接放行，避免合法 JSON
+       里的剧情对白被当成拒答；
+    4. 空输出（保留既有「解析失败→带错误重试」语义，不算致命）；
+    5. 开头出现破限失败/拒写信号；
+    6. 开头出现拒答句式。
+    """
+    result = result or {}
+    text = text or ""
+    finish_reason = normalize_finish_reason(str(result.get("finish_reason") or ""))
+    if result.get("safety_blocked") or finish_reason in SAFETY_FINISH_REASONS:
+        return {"code": SAFETY_BLOCKED, "fatal": True, "safety_blocked": True,
+                "finish_reason": finish_reason}
+    if result.get("upstream_blocked"):
+        return {"code": UPSTREAM_BLOCKED, "fatal": True,
+                "finish_reason": finish_reason}
+    stripped = text.lstrip()
+    if stripped[:1] in ("{", "[") or stripped.startswith("```"):
+        return None
+    if not stripped:
+        return {"code": EMPTY, "fatal": False, "finish_reason": finish_reason}
+    probe = stripped[:_JSON_FAIL_HEAD_CHARS]
+    blocked = detect_blocked_output(probe)
+    if blocked:
+        return {"code": BLOCKED_OUTPUT, "fatal": True, "refused": True,
+                "detail": blocked, "finish_reason": finish_reason}
+    if detect_refusal(probe):
+        return {"code": REFUSAL, "fatal": True, "refused": True,
+                "finish_reason": finish_reason}
+    return None
+
+
+def describe_json_issue(issue: dict | None) -> str:
+    """把 `json_task_issue` 的结果转成一句给人看的中文（含下一步怎么办）。"""
+    issue = issue or {}
+    code = issue.get("code") or ""
+    fr = issue.get("finish_reason") or ""
+    fr_note = f"（finish_reason={fr}）" if fr else ""
+    if code == SAFETY_BLOCKED:
+        return ("被平台/模型内容审核拦截" + fr_note + "——不是 JSON 格式问题，"
+                "同一份报文重试还会被拦，所以已停止重试。"
+                "**破限管不了这一层**：若同样的破甲在正文阶段能过，说明正文走的是"
+                "另一个模型档案（渠道不同、审核尺度不同），建议把「记忆提取」也绑到"
+                "正文在用的那个档案，或本章改用「手动归档」。")
+    if code == UPSTREAM_BLOCKED:
+        return ("被渠道内容策略拦截（请求没送到模型）——不是 JSON 格式问题，"
+                "换渠道或模型档案后再试，或本章改用「手动归档」。")
+    if code == REFUSAL:
+        return ("模型拒答" + fr_note + "——不是 JSON 格式问题，"
+                "同一份报文重试大概率仍被拒。可换模型/渠道，或本章改用「手动归档」。")
+    if code == BLOCKED_OUTPUT:
+        return ("模型输出的是拒绝/失败说明而非 JSON（命中「"
+                + str(issue.get("detail") or "") + "」）——不是 JSON 格式问题，"
+                "可换模型/渠道再试。")
+    if code == EMPTY:
+        return "模型返回空输出（可能被掐断或拒答）"
+    return "记忆提取失败（原因未归类）"

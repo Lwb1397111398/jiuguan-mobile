@@ -131,6 +131,10 @@ class JailbreakLibrary:
             guard = self.gstore.get_jailbreak_completion_guard()
         except Exception:
             guard = True
+        try:
+            mem_pusher = self.gstore.get_jailbreak_memory_pusher()
+        except Exception:
+            mem_pusher = True
         return T.card(ft.Column([
             ft.Row([
                 ft.Container(ft.Icon(ft.Icons.SHIELD_OUTLINED, size=19,
@@ -150,8 +154,8 @@ class JailbreakLibrary:
                         color=T.brand() if active else T.muted(),
                         expand=True),
             ], spacing=T.GAP_XS + 2),
-            ft.Text("创作系任务注入全套；检查/文风审校只注入「引用许可」；"
-                    "记忆提取不注入（纯机械 JSON，避免干扰纪律）。",
+            ft.Text("创作系任务与记忆提取都注入档案全套（锚定＋预确认＋条款＋推杆）；"
+                    "检查/文风审校只注入「引用许可」。",
                     size=11, color=T.muted()),
             ft.Divider(height=1, color=T.line()),
             strength_dd,
@@ -162,6 +166,15 @@ class JailbreakLibrary:
             ]),
             ft.Text("Gemini 系报文末尾自动补「assistant 起手＋user 收尾」"
                     "（与酒馆成功报文同形态）。拒收 assistant 结尾的渠道可关。",
+                    size=11, color=T.muted()),
+            ft.Row([
+                ft.Text("记忆提取带破甲", size=13, expand=True),
+                ft.Switch(value=bool(mem_pusher), active_color=T.brand(),
+                          on_change=self._on_memory_pusher),
+            ]),
+            ft.Text("归档时与正文用同一套档案破甲（锚定＋预确认＋条款＋推杆），"
+                    "只不发「预填充」（接着写半句话，JSON 接不了）。"
+                    "关掉＝回到最初（零破限）；只想减弱就把强度切「轻量」。",
                     size=11, color=T.muted()),
             hint(f"破甲库存放于应用数据目录 jailbreaks/，随全量备份与电脑版互通。"
                  f"共 {count} 套。"),
@@ -223,6 +236,18 @@ class JailbreakLibrary:
         toast(self.page, f"收尾护栏已{'开启' if on else '关闭'}"
               + ("（Gemini 系报文末尾自动补 assistant 起手＋user 收尾）" if on
                  else "（报文不再自动补尾，适合拒收 assistant 结尾的渠道）"))
+        self.refresh()
+
+    def _on_memory_pusher(self, e):
+        on = bool(e.control.value)
+        try:
+            self.gstore.set_jailbreak_memory_pusher(on)
+        except Exception as ex:
+            toast(self.page, f"设置失败：{ex}", error=True)
+            return
+        toast(self.page, f"记忆提取破甲已{'开启' if on else '关闭'}"
+              + ("（与正文同一套档案，只不发预填充）" if on
+                 else "（回到最初：记忆提取零破限）"))
         self.refresh()
 
     def _set_active(self, name: str):

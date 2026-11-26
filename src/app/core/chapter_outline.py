@@ -158,6 +158,59 @@ def _point_index(raw: str) -> int:
     return 0
 
 
+def _parse_outline_blocks(content: str | None) -> list[dict]:
+    """解析序号点，返回 ``[{"index", "content", "start"}]``。
+
+    start 是该点第一行在 ``str(content).strip().splitlines()`` 里的下标，
+    供分章时按原始行边界切割。其余解析规则与 ``split_outline_points`` 完全一致。
+    """
+    text = str(content or "").strip()
+    if not text:
+        return []
+    points: list[dict] = []
+    current_index = 0
+    current_lines: list[str] = []
+    current_start = 0
+
+    def flush():
+        body = "\n".join(current_lines).strip()
+        if body:
+            points.append({"index": current_index, "content": body,
+                           "start": current_start})
+
+    for line_no, line in enumerate(text.splitlines()):
+        sub = _SUB_POINT_RE.match(line)
+        if sub:
+            circled = _point_index(sub.group(1))
+            if current_lines and circled == current_index:
+                current_lines.append(line.strip())
+                continue
+            if not current_lines:
+                # 大纲开头就是子条目（无节拍标题行）：自立为父圈码的点
+                current_index = circled
+                current_start = line_no
+                current_lines = [line.strip()]
+                continue
+            # 圈码 != 当前点序号 → 维持旧行为（按序号点开新点）
+        match = _POINT_START_RE.match(line)
+        if match:
+            flush()
+            current_index = _point_index(match.group(1))
+            current_start = line_no
+            current_lines = [match.group(2).strip()]
+        elif _SECTION_START_RE.match(line):
+            flush()
+            current_index = 0
+            current_start = line_no
+            current_lines = [line.strip()]
+        else:
+            if not current_lines:
+                current_start = line_no
+            current_lines.append(line.strip())
+    flush()
+    return points or [{"index": 0, "content": text, "start": 0}]
+
+
 def split_outline_points(content: str | None) -> list[dict]:
     """解析序号点大纲，返回 ``[{"index": int, "content": str}]``。
 
@@ -168,44 +221,59 @@ def split_outline_points(content: str | None) -> list[dict]:
     行首圈码紧跟括号数字（『①（1）…』）是节拍N 的子条目，并入当前点，
     不当顶级序号点（老板模板两级结构，2026-11-18）。
     """
+    return [{"index": p["index"], "content": p["content"]}
+            for p in _parse_outline_blocks(content)]
+
+
+def split_outline_by_points(content: str | None,
+                            cut_positions: list[int]) -> list[str]:
+    """按序号点位置把大纲切成多段，供「拆章」落库。
+
+    cut_positions 是 1-based 的序号点序号：``3`` 表示「在第 3 个带序号的点
+    之前断开」。支持多个断点；位置 1、越界值、重复值会被忽略，没有有效
+    断点时返回空列表。每段开头的顶级序号重新从 ① 编起，子条目与
+    【章末状态收束】等无序号行原样保留。
+    """
     text = str(content or "").strip()
     if not text:
         return []
-    points: list[dict] = []
-    current_index = 0
-    current_lines: list[str] = []
-    for line in text.splitlines():
-        sub = _SUB_POINT_RE.match(line)
-        if sub:
-            circled = _point_index(sub.group(1))
-            if current_lines and circled == current_index:
-                current_lines.append(line.strip())
-                continue
-            if not current_lines:
-                # 大纲开头就是子条目（无节拍标题行）：自立为父圈码的点
-                current_index = circled
-                current_lines = [line.strip()]
-                continue
-            # 圈码 != 当前点序号 → 维持旧行为（按序号点开新点）
-        match = _POINT_START_RE.match(line)
-        if match:
-            if current_lines:
-                body = "\n".join(current_lines).strip()
-                if body:
-                    points.append({"index": current_index, "content": body})
-            current_index = _point_index(match.group(1))
-            current_lines = [match.group(2).strip()]
-        elif _SECTION_START_RE.match(line):
-            if current_lines:
-                body = "\n".join(current_lines).strip()
-                if body:
-                    points.append({"index": current_index, "content": body})
-            current_index = 0
-            current_lines = [line.strip()]
-        else:
-            current_lines.append(line.strip())
-    if current_lines:
-        body = "\n".join(current_lines).strip()
-        if body:
-            points.append({"index": current_index, "content": body})
-    return points or [{"index": 0, "content": text}]
+    numbered = [p for p in _parse_outline_blocks(text) if p["index"] > 0]
+    if len(numbered) < 2:
+        return []
+    cuts = set()
+    for raw in cut_positions or []:
+        try:
+            pos = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 2 <= pos <= len(numbered):
+            cuts.add(pos)
+    if not cuts:
+        return []
+
+    lines = text.splitlines()
+    cut_lines = [numbered[pos - 1]["start"] for pos in sorted(cuts)]
+    point_lines = {p["start"] for p in numbered}
+    bounds = [0] + cut_lines + [len(lines)]
+    segments: list[str] = []
+    for start, end in zip(bounds, bounds[1:]):
+        out: list[str] = []
+        point_no = 0
+        for line_no in range(start, end):
+            line = lines[line_no]
+            if line_no in point_lines:
+                match = _POINT_START_RE.match(line)
+                body = (match.group(2) if match else line).strip()
+                mark = _point_mark(point_no + 1)
+                point_no += 1
+                out.append(f"{mark} {body}" if body else mark)
+            else:
+                out.append(line)
+        while out and not out[0].strip():
+            out.pop(0)
+        while out and not out[-1].strip():
+            out.pop()
+        if not out:
+            return []
+        segments.append("\n".join(out))
+    return segments
