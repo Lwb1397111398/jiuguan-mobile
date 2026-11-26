@@ -625,10 +625,14 @@ def normalize_spot(raw, index: int = 1) -> dict:
     return pit
 
 
-def normalize_spots(raw) -> dict:
+def normalize_spots(raw, *, max_pits: int | None = MAX_PITS,
+                    max_checked: int | None = MAX_CHECKED_PITS) -> dict:
     """坑清单归一：{"core","keep","pits"}。旧批次没有 spots → 空清单（界面归「未分坑」）。
 
     永不抛异常：坏 JSON / 非 dict 一律当「没有坑」，绝不让整页崩。
+
+    `max_pits` / `max_checked` 默认沿用一期的上限（8 个坑 / 勾 6 个）；群聊审议
+    传 `None` = **不设上限**（2026-11-26 二期 A：坑数量不设上限，坑板只分组不拦）。
     """
     out = {"core": "", "keep": "", "pits": []}
     data = raw
@@ -658,19 +662,23 @@ def normalize_spots(raw) -> dict:
             pit["id"] = f"P{n}"
         seen.add(pit["id"])
         # 勾选上限在这里兜底（找坑一次给你 8 个坑时，超出的自动不勾）：
-        # 界面上限只挡手动点，挡不住模型一次返回 8 个。
+        # 界面上限只挡手动点，挡不住模型一次返回 8 个。群聊模式传 None = 不拦。
         if pit.get("checked"):
             checked_n += 1
-            if checked_n > MAX_CHECKED_PITS:
+            if max_checked is not None and checked_n > int(max_checked):
                 pit["checked"] = False
         out["pits"].append(pit)
-        if len(out["pits"]) >= MAX_PITS:
+        if max_pits is not None and len(out["pits"]) >= int(max_pits):
             break
     return out
 
 
-def spots_of_extra(extra) -> dict:
-    """批次 `extra_json["spots"]` → 归一的坑清单（旧批次没有 → 空）。"""
+def spots_of_extra(extra, *, unlimited: bool = False) -> dict:
+    """批次 `extra_json["spots"]` → 归一的坑清单（旧批次没有 → 空）。
+
+    `unlimited=True`（群聊审议）不套 8 个坑 / 勾 6 个的一期上限：坑是模型边聊边补的，
+    数量本来就该放开；恢复批次时按上限截断等于把老板看过的坑静默删掉。
+    """
     if isinstance(extra, str):
         try:
             extra = json.loads(extra or "{}")
@@ -678,12 +686,17 @@ def spots_of_extra(extra) -> dict:
             extra = {}
     if not isinstance(extra, dict):
         return normalize_spots(None)
+    if unlimited:
+        return normalize_spots(extra.get("spots"), max_pits=None, max_checked=None)
     return normalize_spots(extra.get("spots"))
 
 
-def checked_pits(spots) -> list[dict]:
+def checked_pits(spots, *, unlimited: bool = False) -> list[dict]:
     """勾选要挖的坑（去重、按 id 数字升序：勾选顺序不影响分配）。"""
-    pits = normalize_spots(spots)["pits"]
+    if unlimited:
+        pits = normalize_spots(spots, max_pits=None, max_checked=None)["pits"]
+    else:
+        pits = normalize_spots(spots)["pits"]
     out = [p for p in pits if p.get("checked")]
     out.sort(key=lambda p: (cn_to_int(str(p.get("id") or "").lstrip("Pp")), p.get("id") or ""))
     return out
@@ -822,7 +835,7 @@ def parse_cards(text: str) -> dict:
     return {"cards": cards, "error": "", "warn": warn}
 
 
-def parse_spots(text: str, *, base: str = "", limit: int = MAX_PITS) -> dict:
+def parse_spots(text: str, *, base: str = "", limit: int | None = MAX_PITS) -> dict:
     """解析找坑模型的逐行输出。**永不抛异常**；一行都认不出才 error。
 
     协议（全/半角分隔符与 Markdown 装饰都认）：
@@ -867,7 +880,7 @@ def parse_spots(text: str, *, base: str = "", limit: int = MAX_PITS) -> dict:
         m = re.match(r"^[Pp]\s*([0-9０-９]+)\s*[.、:：]?\s*(.*)$", flat)
         if not m:
             continue
-        if len(out["pits"]) >= int(limit or MAX_PITS):
+        if limit is not None and int(limit) > 0 and len(out["pits"]) >= int(limit):
             out["warn"].append(f"坑超过 {limit} 个，只保留前 {limit} 个")
             break
         num = cn_to_int(m.group(1)) or (len(out["pits"]) + 1)
@@ -2254,6 +2267,942 @@ def _public_card(card: dict) -> dict:
 public_card = _public_card
 
 
+# =====================================================================
+# 群聊审议（2026-11-26 二期 A）：房间 / 上下文 / 解析 / 裁判
+# =====================================================================
+#
+# 三条硬规则（老板 2026-11-26 拍板，改这个模块前先看）：
+# 1. **不设限**：没有建议条数上限、没有方向禁令、没有坑数量上限。
+#    一期那五条硬规矩已搬进 `task_templates.TEMPLATES["synopsis_chat"]`，
+#    是**可编辑的默认建议**；程序不再追加任何内容限制。
+# 2. **不折叠**：后位成员拿到前面所有消息的 `content` 原文（不摘要、不截断）。
+#    唯一边界是模型窗口——超限由界面弹三选一，绝不自动删改。
+# 3. **不删消息**：解析失败也保留原文；重复只标 `_duplicate`，不删卡。
+
+CHAT_ROLES = ("member", "author", "judge", "system")
+CHAT_EVAL_KINDS = ("同意", "反对", "加码", "补充")
+CHAT_VERDICTS = ("采纳", "否决", "合并")
+
+# 每位成员的「重点」（老板指定）字数上限。它**只进这一位自己的提示词**，
+# 绝不写进主提示词模板——写进模板就成了全员共用，等于给所有人下同一条指令
+# （2026-11-27 二期 B）。
+CHAT_FOCUS_MAX = 200
+
+# 默认房间：3 位成员 + 1 位裁判（都还没选档案，由界面让老板选）
+DEFAULT_CHAT_MEMBERS = 3
+
+DEFAULT_CHAT_ROOM = {
+    "version": 1,
+    "members": [{"id": f"m{i}", "profile_id": 0, "fallback_profile_id": 0,
+                 "focus": ""}
+                for i in range(1, DEFAULT_CHAT_MEMBERS + 1)],
+    "judge_profile_id": 0,
+    "judge_fallback_profile_id": 0,
+    "auto": False,          # 默认手动：老板点「下一位」
+    "jailbreak": True,      # 本次带破甲（按各档案自己的设置）
+    "base_mode": "auto",    # auto / full（底稿默认发全文）
+    # 显示偏好（2026-11-27 二期 B）：默认**展开**长消息、默认**隐藏**已撤回
+    "collapse_long": False,
+    "show_superseded": False,
+}
+
+# 输出格式协议：**程序追加**（老板改主提示词也改不掉它），但它只管标记方式，
+# 不管内容——这样解析永远可用，而「提什么、提多少」仍然完全放开。
+CHAT_FORMAT_MEMBER = (
+    "【输出格式协议（程序按这些标记拆块；它只管格式，不限制你写什么）】\n"
+    "1. 正文（评析 + 你的判断）写在【发言】下面，照常分行分段；\n"
+    "2. 要补新坑写【新坑】，一行一个：\n"
+    "   P编号 类型｜坑名｜底稿原句（逐字抄）｜现在缺什么｜读者会失去什么｜方向1/方向2｜落点\n"
+    "   类型只写 薄 / 理 / 平 / 你指定；落点写 整体层 / 分卷N / 由你判断。\n"
+    "3. 要评析某条已有建议写【评析】，一行一个：E 编号｜同意/反对/加码｜一句理由\n"
+    "   （编号用前面发言里标出的卡片编号）。\n"
+    "4. 要提建议写【建议】，下面是 JSON 数组；条数不限，字段：\n"
+    "   title / body / pit / dir / gain / kind / tags / level / scope\n"
+    "   （pit 填坑号，坑外写 0；kind 填 深挖/修补/加线；level 填 总纲/情节/素材）。\n"
+    "不要用 Markdown 表格代替 JSON。"
+)
+
+CHAT_FORMAT_JUDGE = (
+    "【输出格式协议（程序按这些标记拆块；它只管格式）】\n"
+    "逐卡一行：\n"
+    "  V 编号｜采纳｜一句理由\n"
+    "  V 编号｜否决｜一句理由\n"
+    "  V 编号｜合并到 12｜一句理由\n"
+    "按坑报缺口：\n"
+    "  ! P1：缺口一句话\n"
+    "总评：\n"
+    "  @ 总评：一句话\n"
+    "编号就是上面【全部建议卡】里的编号；宁可少写，也不要写清单里没有的编号。"
+)
+
+
+def _focus_text(raw) -> str:
+    """成员「重点」归一：去空白、按字数上限截断。**永不返回 None**。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return text[:CHAT_FOCUS_MAX]
+
+
+def normalize_chat_room(raw) -> dict:
+    """房间配置归一。**永不抛异常**；成员数不设上限（至少 1 位）。
+
+    坏 JSON / 空配置回落默认 3 位（都没选档案，界面会提示选模型）。
+    """
+    cfg = {"version": 1,
+           "members": [dict(m) for m in DEFAULT_CHAT_ROOM["members"]],
+           "judge_profile_id": 0, "judge_fallback_profile_id": 0,
+           "auto": False, "jailbreak": True, "base_mode": "auto",
+           "collapse_long": False, "show_superseded": False}
+    data = raw
+    if isinstance(data, str):
+        s = data.strip()
+        data = None
+        if s:
+            try:
+                data = json.loads(s)
+            except (TypeError, ValueError):
+                data = None
+    if not isinstance(data, dict):
+        return cfg
+    members = data.get("members")
+    out: list[dict] = []
+    if isinstance(members, list):
+        for i, item in enumerate(members, 1):
+            if not isinstance(item, dict):
+                continue
+            out.append({
+                "id": str(item.get("id") or f"m{i}").strip() or f"m{i}",
+                "profile_id": max(0, _safe_int(item.get("profile_id"), 0)),
+                "fallback_profile_id": max(0, _safe_int(item.get("fallback_profile_id"), 0)),
+                # 重点：旧配置没有这个键 → 回落空串（绝不能变成 None，
+                # 否则界面拼提示词时会写出「None」）
+                "focus": _focus_text(item.get("focus")),
+            })
+    if not out:
+        return cfg
+    # 成员 id 去重（重名会让「谁还没发言」判错）
+    seen: set[str] = set()
+    for i, m in enumerate(out, 1):
+        if m["id"] in seen:
+            m["id"] = f"m{i}"
+            while m["id"] in seen:
+                m["id"] = m["id"] + "_"
+        seen.add(m["id"])
+    cfg["members"] = out
+    cfg["judge_profile_id"] = max(0, _safe_int(data.get("judge_profile_id"), 0))
+    cfg["judge_fallback_profile_id"] = max(
+        0, _safe_int(data.get("judge_fallback_profile_id"), 0))
+    cfg["auto"] = _as_bool(data.get("auto"), False)
+    cfg["jailbreak"] = _as_bool(data.get("jailbreak"), True)
+    cfg["collapse_long"] = _as_bool(data.get("collapse_long"), False)
+    cfg["show_superseded"] = _as_bool(data.get("show_superseded"), False)
+    mode = str(data.get("base_mode") or "").strip().lower()
+    cfg["base_mode"] = mode if mode in ("auto", "full") else "auto"
+    return cfg
+
+
+def chat_role_label(role: str, member_no: int = 1, member_count: int = 1) -> str:
+    """`{role}` 占位符的内容：给模型看的身份说明。"""
+    if str(role or "") == "judge":
+        return "裁判（只做取舍，不再提点子）"
+    no = max(1, int(member_no or 1))
+    if no == 1:
+        return "开场：先诊断底稿，再提建议"
+    return "接着前面的发言评析，再提自己的建议"
+
+
+def render_pit_board(spots) -> str:
+    """坑板 → `{pits}` 块。**不设数量上限、不按勾选过滤**（群聊里坑板只分组不拦）。"""
+    data = normalize_spots(spots, max_pits=None, max_checked=None)
+    pits = data.get("pits") or []
+    if not pits:
+        return "（坑板是空的：你可以自己诊断并补坑）"
+    blocks: list[str] = []
+    for pit in pits:
+        head = (f"{pit.get('id')} {pit.get('kind') or '薄'} · "
+                f"{pit.get('title') or ''}")
+        if pit.get("scope"):
+            head += f"（落点：{pit['scope']}）"
+        lines = [head]
+        if pit.get("anchor"):
+            lines.append(f"  底稿原句：{pit['anchor']}")
+        if pit.get("lack"):
+            label = "哪里站不住" if pit.get("kind") == "理" else "现在缺什么"
+            lines.append(f"  {label}：{pit['lack']}")
+        if pit.get("effect"):
+            lines.append(f"  读者会失去什么：{pit['effect']}")
+        dirs = [str(d) for d in (pit.get("dirs") or []) if str(d).strip()]
+        if dirs:
+            lines.append("  方向：" + " / ".join(dirs))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _msg_meta(msg: dict) -> dict:
+    raw = (msg or {}).get("meta_json")
+    if isinstance(raw, dict):
+        return raw
+    try:
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _msg_items(msg: dict) -> list:
+    raw = (msg or {}).get("items_json")
+    if isinstance(raw, list):
+        return raw
+    try:
+        data = json.loads(raw or "[]")
+        return data if isinstance(data, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+# ---------- 已撤回（软撤回，2026-11-27 二期 B）----------
+#
+# 「撤回并从这条重跑」= **只打标记，一行都不删**：
+#   * 消息：`meta_json["superseded"] = True`（原文仍逐字留在库里）
+#   * 卡片：`card_json["_superseded"] = True` + `selected=0` + `selectable=0`
+# 所有提示词只排未撤回的消息/卡片；消息区默认隐藏，卡片可用筛选翻出来看。
+
+def is_superseded_msg(msg) -> bool:
+    """这条消息是否已被撤回（软撤回：数据还在，只是不再参与上下文）。"""
+    return bool(_msg_meta(msg or {}).get("superseded"))
+
+
+def is_superseded_card(card) -> bool:
+    return bool((card or {}).get("_superseded"))
+
+
+def superseded_from(messages, message_id: int) -> list[int]:
+    """从这条（含）到末尾该标已撤回的消息 id 列表。
+
+    找不到这个 id（比如那条没落库成功）就返回空表——**绝不猜**、绝不误伤别人。
+    系统气泡不参与（它不在时间线里，也没有 id）。
+    """
+    mid = _safe_int(message_id, 0)
+    if not mid:
+        return []
+    rows = [m for m in (messages or []) if isinstance(m, dict)]
+    start = next((i for i, m in enumerate(rows)
+                  if _safe_int(m.get("id"), 0) == mid), -1)
+    if start < 0:
+        return []
+    out: list[int] = []
+    for msg in rows[start:]:
+        if str(msg.get("role") or "") == "system":
+            continue
+        got = _safe_int(msg.get("id"), 0)
+        if got and got not in out:
+            out.append(got)
+    return out
+
+
+def mark_superseded_cards(cards, message_ids) -> int:
+    """把属于这些发言的卡标成已撤回：`_superseded=1` + 不勾 + 不可勾。
+
+    返回改了几张。**一张都不删**（老板 2026-11-27 明确要求：数据保留、卡片保留）。
+    """
+    ids = {_safe_int(x, 0) for x in (message_ids or []) if _safe_int(x, 0)}
+    if not ids:
+        return 0
+    changed = 0
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        if _safe_int(card.get("message_id"), 0) not in ids:
+            continue
+        card["_superseded"] = 1
+        card["_checked"] = False
+        card["selectable"] = 0
+        changed += 1
+    return changed
+
+
+def superseded_message_ids(messages) -> set[int]:
+    """已撤回消息的 id 集合（恢复批次时用来给卡片补标）。"""
+    out: set[int] = set()
+    for msg in messages or []:
+        if not isinstance(msg, dict) or not is_superseded_msg(msg):
+            continue
+        mid = _safe_int(msg.get("id"), 0)
+        if mid:
+            out.add(mid)
+    return out
+
+
+
+def _msg_who(msg: dict) -> str:
+    """消息头里的发言者：「第 2 位成员 · 乙模型」/「老板插话」/「裁判」。"""
+    role = str((msg or {}).get("role") or "member")
+    meta = _msg_meta(msg)
+    if role == "author":
+        return "老板插话"
+    if role == "judge":
+        model = str((msg or {}).get("profile_model") or "")
+        return "裁判" + (f" · {model}" if model else "")
+    no = _safe_int(meta.get("member_no"), 0)
+    model = str((msg or {}).get("profile_model") or "")
+    head = f"第 {no} 位成员" if no else "成员"
+    return head + (f" · {model}" if model else "")
+
+
+def _quote_block(msg: dict) -> str:
+    """老板引用的卡 / 坑：原文进上下文（引用卡全文，不靠编号猜）。"""
+    quote = _msg_meta(msg).get("quote")
+    if not isinstance(quote, dict):
+        return ""
+    kind = str(quote.get("kind") or "")
+    if kind == "card":
+        title = str(quote.get("title") or "")
+        body = str(quote.get("body") or "")
+        seq = _safe_int(quote.get("seq"), 0)
+        head = f"（引用：第 {seq} 条《{title}》" if seq else f"（引用：《{title}》"
+        return head + (f"\n引用原文：{body}）" if body else "）")
+    if kind == "pit":
+        pid = str(quote.get("id") or "")
+        title = str(quote.get("title") or "")
+        anchor = str(quote.get("anchor") or "")
+        lack = str(quote.get("lack") or "")
+        parts = [f"（引用坑：{pid} {title}".rstrip()]
+        if anchor:
+            parts.append(f"底稿原句：{anchor}")
+        if lack:
+            parts.append(f"现在缺什么：{lack}")
+        return "\n".join(parts) + "）"
+    if kind == "msg":
+        # 引用整条发言：只给编号与位置（全文本来就在上面的时间线里，
+        # 再抄一遍等于把上下文翻倍 —— 这不是「折叠」，是不重复喂同一段）
+        seq = _safe_int(quote.get("seq"), 0)
+        who = str(quote.get("who") or "某条发言")
+        return (f"（引用：第 {seq} 条 · {who} 的整条发言；全文见上文第 {seq} 条）"
+                if seq else f"（引用：{who} 的整条发言）")
+    return ""
+
+
+def format_chat_timeline(messages, *, exclude_ids=None) -> tuple[str, list[int]]:
+    """把前面的消息按**原文**排成上下文。返回 (文本, 被手动排除的条号)。
+
+    - 一条都不摘要、不截断：`content` 原样贴；
+    - 老板插话也在这条时间线里（标【老板插话】），另有一份在 `{author}` 块里
+      —— 重复是故意的：要求下一位开头回应；
+    - `exclude_ids` 只影响本次调用（界面在窗口超限时让老板手动选），**不删库**。
+    """
+    excluded = {int(x) for x in (exclude_ids or set()) if str(x).strip()}
+    blocks: list[str] = []
+    skipped: list[int] = []
+    n = 0
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        if str(msg.get("role") or "") == "system":
+            continue
+        if is_superseded_msg(msg):
+            continue                     # 已撤回：连编号都不占（与页面编号一致）
+        content = str(msg.get("content") or "")
+        if not content.strip():
+            continue
+        n += 1
+        mid = _safe_int(msg.get("id"), 0)
+        if mid and mid in excluded:
+            skipped.append(n)
+            continue
+        quote = _quote_block(msg)
+        block = f"【第 {n} 条 · {_msg_who(msg)}】\n{content}"
+        if quote:
+            block += "\n" + quote
+        blocks.append(block)
+    if not blocks:
+        return "（还没有人发言）", skipped
+    text = "\n\n".join(blocks)
+    if skipped:
+        nums = "、".join(str(x) for x in skipped)
+        text = (f"（注意：本次因上下文窗口，作者手动选择不带第 {nums} 条发言；"
+                f"这是作者的选择，不是程序裁剪）\n\n" + text)
+    return text, skipped
+
+
+def format_author_block(messages, *, exclude_ids=None) -> str:
+    """`{author}`：老板插话汇总（最高优先，要求下一位开头回应）。"""
+    excluded = {int(x) for x in (exclude_ids or set()) if str(x).strip()}
+    lines: list[str] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") != "author":
+            continue
+        if is_superseded_msg(msg):
+            continue
+        mid = _safe_int(msg.get("id"), 0)
+        if mid and mid in excluded:
+            continue
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        quote = _quote_block(msg)
+        block = content + ("\n" + quote if quote else "")
+        lines.append(block)
+    return "\n\n".join(lines) if lines else "（暂无：老板还没有插话）"
+
+
+def format_author_notes(messages, *, exclude_ids=None) -> str:
+    """吸收反馈里的「老板在本轮说过」：原话照抄，不摘要、不挑拣。
+
+    老板的插话是最硬的取舍依据（「第三卷要删掉」「别加新人物」），吸收时必须带上，
+    否则模型会按自己的偏好改。没有插话就返回空串（一期批次不受影响）。
+    """
+    excluded = {int(x) for x in (exclude_ids or set()) if str(x).strip()}
+    lines: list[str] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") != "author":
+            continue
+        if is_superseded_msg(msg):
+            continue
+        mid = _safe_int(msg.get("id"), 0)
+        if mid and mid in excluded:
+            continue
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        quote = _quote_block(msg)
+        lines.append(content + ("\n" + quote if quote else ""))
+    if not lines:
+        return ""
+    return ("老板在本轮说过（最高优先，照这个取舍；下面每条点子的做法若与它冲突，"
+            "以老板为准）：\n" + "\n\n".join(f"- {x}" for x in lines))
+
+
+def format_cards_for_judge(cards) -> str:
+    """`{cards}`：全部建议卡（编号从 1 起、正文全文、不截断）。
+
+    **已撤回的卡不进清单**（2026-11-27 二期 B）：清单编号就是裁判写 V 行的编号，
+    页面在调用前也会先剔除已撤回卡——两边都不许让编号错位。
+    """
+    cards = [c for c in (cards or []) if c and not is_superseded_card(c)]
+    if not cards:
+        return "（还没有建议卡）"
+    blocks: list[str] = []
+    for i, card in enumerate(cards, 1):
+        pit = str(card.get("pit") or "")
+        head = f"{i}. "
+        tags = "/".join(x for x in (pit or "未分坑", str(card.get("dir") or ""),
+                                    str(card.get("kind") or "")) if x)
+        head += f"[{tags}] {card.get('title') or ''}"
+        meta = "/".join(x for x in (str(card.get("level") or ""),
+                                    str(card.get("scope") or "")) if x)
+        if meta:
+            head += f"（{meta}）"
+        who = str(card.get("officer_name") or "")
+        if who:
+            head += f" —— {who}"
+        body = str(card.get("body") or card.get("mechanism") or "")
+        block = head + (f"\n   {body}" if body else "")
+        if card.get("gain"):
+            block += f"\n   效果：{card['gain']}"
+        if card.get("_duplicate"):
+            block += "\n   （与其他建议重复，已标出但保留）"
+        blocks.append(block)
+    return "\n\n".join(blocks)
+
+
+def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
+                      member_count: int = 1, base: str = "", spots=None,
+                      messages=None, cards=None, exclude_ids=None,
+                      focus: str = "") -> str:
+    """渲染群聊任务：主提示词（可被老板整段改）+ **程序追加的输出格式协议**。
+
+    护栏（与一期 `render_officer_task` 同款，且更严）：自定义模板漏写
+    `{base}` / `{prior}` / `{author}` 时，底稿、前面发言、老板插话会被整体丢掉
+    —— 一旦发生就用内置默认模板重渲一次。宁可无视自定义，也不能让上下文丢失。
+
+    不折叠：`{prior}` 是前面所有消息的 `content` 原文拼接；这里不做任何截断。
+
+    `focus` = **这一位**成员的重点（老板指定）。它由程序追加在协议之前，
+    **只给成员、绝不给裁判**，也绝不写进主提示词模板——写进模板就成了全员共用，
+    等于替所有人下了同一条指令（2026-11-27 二期 B）。
+    """
+    from . import task_templates as tt
+    is_judge = str(role or "") == "judge"
+    data = normalize_spots(spots, max_pits=None, max_checked=None)
+    prior_text, _skipped = format_chat_timeline(messages, exclude_ids=exclude_ids)
+    author_text = format_author_block(messages, exclude_ids=exclude_ids)
+    params = {
+        "role": chat_role_label("judge" if is_judge else "member",
+                                member_no, member_count),
+        "member_no": str(max(1, int(member_no or 1))),
+        "member_count": str(max(1, int(member_count or 1))),
+        "base": str(base or "").strip() or "（未提供底稿）",
+        "core": str(data.get("core") or "").strip() or "（未指定）",
+        "keep": str(data.get("keep") or "").strip() or "（未指定）",
+        "pits": render_pit_board(data),
+        "prior": prior_text,
+        "author": author_text,
+        "cards": format_cards_for_judge(cards),
+    }
+    key = "synopsis_chat_judge" if is_judge else "synopsis_chat"
+    text = tt.render(key, store, **params)
+
+    need = []
+    if str(base or "").strip() and params["base"] not in text:
+        need.append("base")
+    if prior_text != "（还没有人发言）" and prior_text not in text:
+        need.append("prior")
+    if author_text != "（暂无：老板还没有插话）" and author_text not in text:
+        need.append("author")
+    if params["pits"] not in text:
+        need.append("pits")
+    if is_judge and cards and params["cards"] not in text:
+        need.append("cards")
+    if need:
+        builtin = tt.TEMPLATES.get(key, "")
+        if builtin:
+            text = tt.fill_placeholders(builtin, **params)
+    note = CHAT_FORMAT_JUDGE if is_judge else CHAT_FORMAT_MEMBER
+    blocks = [text.rstrip()]
+    focus_text = "" if is_judge else _focus_text(focus)
+    if focus_text:
+        blocks.append("【这位成员的重点（老板指定）】\n" + focus_text)
+    blocks.append(note)
+    return "\n\n".join(blocks)
+
+
+# ---------- 解析 ----------
+
+_CHAT_HEAD_RE = re.compile(r"^\s*(?:#{1,4}\s*)?[【\[]\s*([^】\]]{1,16})\s*[】\]]\s*[:：]?\s*$")
+_CHAT_PIT_HEAD_WORDS = ("新坑", "补坑", "坑")
+_CHAT_EVAL_HEAD_WORDS = ("评析", "评价", "E 行", "E行", "回应")
+_CHAT_CARD_HEAD_WORDS = ("建议", "卡片", "json", "JSON", "点子")
+
+
+def _split_chat_sections(text: str) -> list[tuple[str, str]]:
+    """按【发言】/【新坑】/【评析】/【建议】这类标题切段；标题前的内容归「__pre__」。"""
+    out: list[tuple[str, str]] = []
+    name = "__pre__"
+    buf: list[str] = []
+    for line in str(text or "").splitlines():
+        m = _CHAT_HEAD_RE.match(line)
+        if m:
+            body = "\n".join(buf).strip()
+            if body or name != "__pre__":
+                out.append((name, body))
+            name = m.group(1).strip()
+            buf = []
+            continue
+        buf.append(line)
+    body = "\n".join(buf).strip()
+    if body or name != "__pre__":
+        out.append((name, body))
+    return out
+
+
+def _section_text(sections, words) -> str:
+    picked = []
+    for name, body in sections:
+        low = str(name or "")
+        if any(w in low for w in words) and body.strip():
+            picked.append(body.strip())
+    return "\n\n".join(picked)
+
+
+def _json_array_closed(text: str) -> bool:
+    """粗判 JSON 数组是否闭合（用于给气泡打「被截断」标；不参与解析）。"""
+    s = str(text or "")
+    start = s.find("[")
+    if start < 0:
+        return False
+    depth = 0
+    in_str = False
+    esc = False
+    seen = False
+    for ch in s[start:]:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            seen = True
+            if depth <= 0:
+                return seen
+    return False
+
+
+def parse_chat_message(text: str, *, base: str = "") -> dict:
+    """解析一条群聊发言。**永不抛异常**，也**不丢原文**。
+
+    返回：
+      content  —— 模型原始输出（逐字，落库就是它）
+      spots    —— 这条新补的坑 + 可能的 @ 核心 / K 不能动（**不限数量**）
+      cards    —— 解析出的建议卡（jsonx 能从截断 JSON 里抢救前面的完整卡）
+      evals    —— E 行（对前面建议的同意/反对/加码）
+      json_ok  —— JSON 数组是否闭合（false = 可能被截断）
+      error    —— 只有「整条空白」才算致命；解析不出卡片只进 warn
+    """
+    raw = str(text or "")
+    out = {"content": raw, "spots": normalize_spots(None, max_pits=None,
+                                                    max_checked=None),
+           "cards": [], "evals": [], "json_ok": False, "has_json": False,
+           "error": "", "warn": []}
+    if not raw.strip():
+        out["error"] = "输出为空"
+        return out
+
+    sections = _split_chat_sections(raw)
+    pit_text = _section_text(sections, _CHAT_PIT_HEAD_WORDS)
+    eval_text = _section_text(sections, _CHAT_EVAL_HEAD_WORDS)
+    card_text = _section_text(sections, _CHAT_CARD_HEAD_WORDS)
+
+    # --- 坑：优先只看【新坑】段；没有该段就扫全文（第 1 位的诊断可能在开头）---
+    parsed_spots = parse_spots(pit_text or raw, base=base, limit=None)
+    core_extra = parse_spots(raw, base=base, limit=None)
+    spots = normalize_spots({"core": parsed_spots.get("core") or core_extra.get("core") or "",
+                             "keep": parsed_spots.get("keep") or core_extra.get("keep") or "",
+                             "pits": parsed_spots.get("pits") or []},
+                            max_pits=None, max_checked=None)
+    out["spots"] = spots
+    if parsed_spots.get("warn"):
+        out["warn"].extend(str(w) for w in parsed_spots["warn"]
+                           if "只保留前" not in str(w) and "不到 3 个坑" not in str(w))
+
+    # --- E 行 ---
+    out["evals"] = parse_evals(eval_text or raw)
+
+    # --- 建议卡：优先【建议】段；否则找围栏 JSON；再否则全文抢救 ---
+    candidates = [card_text] if card_text else []
+    for block in _fenced_json_blocks(raw):
+        if block not in candidates:
+            candidates.append(block)
+    candidates.append(raw)
+    parsed_cards = {"cards": [], "error": "没有找到 JSON 数组", "warn": []}
+    for cand in candidates:
+        if not str(cand or "").strip():
+            continue
+        got = parse_cards(cand)
+        if got.get("cards"):
+            parsed_cards = got
+            out["has_json"] = True
+            out["json_ok"] = _json_array_closed(cand)
+            break
+        if not parsed_cards.get("cards") and got.get("error"):
+            parsed_cards = got
+    out["cards"] = list(parsed_cards.get("cards") or [])
+    if parsed_cards.get("warn"):
+        out["warn"].extend(str(w) for w in parsed_cards["warn"])
+    if not out["cards"]:
+        # 解析不出卡片不是「消息失败」：正文、E 行、坑都还在，卡片面板照常可用
+        out["warn"].append(
+            "这条没解析出建议 JSON（原文已完整保留）："
+            + str(parsed_cards.get("error") or "没有数组"))
+    return out
+
+
+def _fenced_json_blocks(text: str) -> list[str]:
+    """取出 ```json ... ``` / ``` ... ``` 围栏块（没有就返回空）。"""
+    blocks = re.findall(r"```(?:json|JSON)?\s*\n([\s\S]*?)```", str(text or ""))
+    return [b.strip() for b in blocks if b.strip()]
+
+
+def parse_evals(text: str) -> list[dict]:
+    """E 行：`E 3｜同意｜理由` → [{idx, kind, reason}]（idx 0-based）。"""
+    out: list[dict] = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip().lstrip("-*· ").strip().replace("｜", "|")
+        if not line:
+            continue
+        m = re.match(r"^[EＥe]\s*(\d+)\s*[.、:：]?\s*(.*)$", line)
+        if not m:
+            continue
+        num = _safe_int(m.group(1), 0)
+        if num <= 0:
+            continue
+        rest = m.group(2).strip()
+        parts = [p.strip() for p in rest.split("|") if p.strip()]
+        kind = ""
+        reason = ""
+        for part in parts:
+            if not kind and any(k in part for k in CHAT_EVAL_KINDS):
+                for k in CHAT_EVAL_KINDS:
+                    if k in part:
+                        kind = k
+                        break
+                continue
+            if part and not reason:
+                reason = part
+        out.append({"idx": num - 1, "kind": kind or "补充",
+                    "reason": reason or rest[:120]})
+    return out
+
+
+def parse_verdicts(text: str, card_count: int = 0) -> dict:
+    """解析裁判的 V 行。**永不抛异常**；认不出任何行 → error（卡片照常可用）。
+
+      V 3｜采纳｜理由
+      V 4｜否决｜理由
+      V 5｜合并到 12｜理由
+      ! P1：缺口一句话
+      @ 总评：一句话
+    编号越界/重复忽略；截断时前面已判的行仍然有效。
+    """
+    out = {"verdicts": [], "gap": "", "summary": "", "error": "", "raw": str(text or "")}
+    for raw in str(text or "").splitlines():
+        line = raw.strip().lstrip("-*· ").strip().replace("｜", "|")
+        if not line:
+            continue
+        if line.startswith("!"):
+            body = re.sub(r"^!\s*(?:缺口\s*[：:]\s*)?", "", line[1:].strip())
+            if body and not out["gap"]:
+                out["gap"] = body.strip()
+            continue
+        if line.startswith("@"):
+            body = re.sub(r"^@\s*(?:总评\s*[：:]\s*)?", "", line[1:].strip())
+            if body:
+                out["summary"] = body.strip()
+            continue
+        m = re.match(r"^[Vv]\s*(\d+)\s*[.、:：]?\s*(.*)$", line)
+        if not m:
+            continue
+        for idx in _digest_idx_list(m.group(1)):
+            if not _valid_idx(idx, card_count):
+                continue
+            rest = m.group(2).strip()
+            parts = [p.strip() for p in rest.split("|") if p.strip()]
+            head = parts[0] if parts else rest
+            reason = "｜".join(parts[1:]).strip()
+            into = -1
+            if "合并" in head:
+                verdict = "合并"
+                mm = re.search(r"(\d+)", head)
+                if mm:
+                    into = _safe_int(mm.group(1), 0) - 1
+                if into < 0 and len(parts) > 1:
+                    mm = re.search(r"(\d+)", parts[1])
+                    if mm:
+                        into = _safe_int(mm.group(1), 0) - 1
+                    reason = "｜".join(parts[2:]).strip()
+            elif "否决" in head or "不采纳" in head or "驳回" in head or "拒绝" in head:
+                verdict = "否决"
+            elif "采纳" in head or "通过" in head:
+                verdict = "采纳"
+            else:
+                continue
+            if into >= 0 and not _valid_idx(into, card_count):
+                into = -1
+            out["verdicts"].append({"idx": idx, "verdict": verdict,
+                                    "into": int(into), "reason": reason})
+    if not (out["verdicts"] or out["gap"] or out["summary"]):
+        out["error"] = "裁判输出无法解析（没有认出任何 V 行）"
+    return out
+
+
+def apply_verdicts(cards: list[dict], verdicts: dict | list) -> dict:
+    """把裁判结论贴到卡片上（`_verdict` / `_verdict_reason` / 合并走 `_merged_into`）。"""
+    cards = list(cards or [])
+    data = verdicts if isinstance(verdicts, dict) else {"verdicts": verdicts or []}
+    for card in cards:
+        for key in ("_verdict", "_verdict_reason", "_merged_into",
+                    "_merge_target", "_merge_reason"):
+            card.pop(key, None)
+    counts = {"采纳": 0, "否决": 0, "合并": 0, "ignored": 0}
+    for item in data.get("verdicts") or []:
+        idx = _safe_int((item or {}).get("idx"), -1)
+        if not (0 <= idx < len(cards)):
+            counts["ignored"] += 1
+            continue
+        kind = str((item or {}).get("verdict") or "")
+        if kind not in CHAT_VERDICTS:
+            counts["ignored"] += 1
+            continue
+        cards[idx]["_verdict"] = kind
+        cards[idx]["_verdict_reason"] = str((item or {}).get("reason") or "")
+        counts[kind] += 1
+        if kind == "合并":
+            into = _safe_int((item or {}).get("into"), -1)
+            if 0 <= into < len(cards) and into != idx:
+                cards[idx]["_merged_into"] = into
+                cards[idx]["_merge_target"] = _card_identity(cards[into])
+                cards[idx]["_merge_reason"] = str((item or {}).get("reason") or "")
+            else:
+                cards[idx].pop("_merged_into", None)
+                cards[idx].pop("_merge_target", None)
+                counts["合并"] -= 1
+                counts["ignored"] += 1
+    counts["verdicts"] = len(data.get("verdicts") or [])
+    return counts
+
+
+def mark_duplicates(cards: list[dict], prior_cards=None) -> int:
+    """重复建议只标 `_duplicate`，**不删卡**（老板明确要求）。
+
+    判据：`sig_exact` 相同，或「标题 + 一句话」相似度 ≥0.85。
+    同一条消息内部的重复也要标（后来的那张标，前一张不动）。
+    """
+    known = list(prior_cards or [])
+    marked = 0
+    for card in cards or []:
+        sig = str(card.get("sig_exact") or "")
+        mine = norm_text(f"{card.get('title') or ''}{card.get('one_line') or ''}")
+        dup = None
+        for prev in known:
+            if sig and sig == str(prev.get("sig_exact") or ""):
+                dup = prev
+                break
+            other = norm_text(f"{prev.get('title') or ''}{prev.get('one_line') or ''}")
+            if not mine or not other:
+                continue
+            sm = difflib.SequenceMatcher(None, mine, other)
+            if sm.quick_ratio() < 0.8:
+                continue
+            if sm.ratio() >= 0.85:
+                dup = prev
+                break
+        if dup is not None:
+            card["_duplicate"] = 1
+            card["_dup_of"] = str(dup.get("title") or "")
+            marked += 1
+        known.append(card)
+    return marked
+
+
+def chat_window_status(prompt: str, profile: dict, *, output_reserve: int = 0) -> dict:
+    """估算「输入 token / 该档案窗口」。超限时由界面弹三选一，**绝不自动裁剪**。
+
+    `output_reserve` 缺省用档案的 max_tokens（输出长度由档案决定，程序不加限制）。
+    """
+    profile = profile or {}
+    try:
+        window = int(profile.get("context_length") or DEFAULT_CONTEXT_LENGTH)
+    except (TypeError, ValueError):
+        window = DEFAULT_CONTEXT_LENGTH
+    window = max(1000, window)
+    input_tokens = estimate_tokens(prompt or "")
+    try:
+        out = int(output_reserve or profile.get("max_tokens") or 2000)
+    except (TypeError, ValueError):
+        out = 2000
+    out = max(0, out)
+    used = input_tokens + out
+    ratio = used / window if window else 0.0
+    return {
+        "ok": used <= window,
+        "over": max(0, used - window),
+        "window": window,
+        "input_tokens": input_tokens,
+        "output_tokens": out,
+        "used": used,
+        "ratio": round(ratio, 4),
+        "note": (f"输入约 {input_tokens} token + 输出预留 {out} / "
+                 f"窗口 {window} token（{ratio * 100:.0f}%）"),
+        "chars": len(prompt or ""),
+    }
+
+
+def chat_cost(cost_json) -> dict:
+    """消息花费归一：{"元": 0.02}。坏 JSON 返回空表。"""
+    if isinstance(cost_json, dict):
+        data = cost_json
+    else:
+        try:
+            data = json.loads(cost_json or "{}")
+        except (TypeError, ValueError):
+            return {}
+    out: dict[str, float] = {}
+    if not isinstance(data, dict):
+        return out
+    for k, v in data.items():
+        try:
+            out[str(k)] = round(float(v), 4)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def merge_chat_cost(total: dict, add: dict) -> dict:
+    """两份花费按币种相加（不同币种绝不混算）。"""
+    out = {str(k): float(v) for k, v in (total or {}).items()}
+    for k, v in (add or {}).items():
+        out[str(k)] = round(out.get(str(k), 0.0) + float(v), 4)
+    return out
+
+
+def chat_tokens(msg) -> dict:
+    """一条消息的 token 明细：`{"in", "out", "total", "detail"}`。
+
+    `tokens` 列存的是 in+out 合计；in/out 分项在 `meta_json["tokens_in"/"tokens_out"]`
+    （2026-11-27 二期 B 起写）。旧消息只有合计 → `detail=False`，界面别硬拆。
+    """
+    msg = msg or {}
+    meta = _msg_meta(msg)
+    total = _safe_int(msg.get("tokens"), 0)
+    tin = _safe_int(meta.get("tokens_in"), 0)
+    tout = _safe_int(meta.get("tokens_out"), 0)
+    detail = bool(tin or tout)
+    if not total:
+        total = tin + tout
+    return {"in": tin, "out": tout, "total": total, "detail": detail}
+
+
+# 卡片筛选的四组条件（2026-11-27 二期 B）：**只影响显示，不删卡、不改勾选**。
+CARD_FILTER_KINDS = ("深挖", "修补", "加线")
+CARD_FILTER_VERDICTS = ("采纳", "否决", "合并", "未裁")
+CARD_FILTER_MARKS = ("疑似加线", "重复", "已撤回")
+
+
+def filter_cards(cards, *, pit: str = "", kind: str = "", verdict: str = "",
+                 mark: str = "") -> list[dict]:
+    """按「坑 / 类型 / 裁判 / 标记」筛卡。空串 = 全部。
+
+    两条口径（老板 2026-11-27 定）：
+    - `mark=""`（全部）**不含已撤回**，要看已撤回就选「标记 = 已撤回」——
+      撤回过的卡默认就该消失在视线里，但一条都没删。
+    - 「未裁」= 没有 `_verdict` 的卡；`kind` 为空的卡算「未标」。
+    """
+    out: list[dict] = []
+    want_sup = str(mark or "") == "已撤回"
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        sup = is_superseded_card(card)
+        if want_sup != sup:
+            continue
+        if pit:
+            if pit_of(card.get("pit")) != str(pit):
+                continue
+        if kind:
+            got = kind_of(card.get("kind"))
+            if str(kind) == "未标":
+                if got:
+                    continue
+            elif got != str(kind):
+                continue
+        if verdict:
+            got = str(card.get("_verdict") or "")
+            if str(verdict) == "未裁":
+                if got:
+                    continue
+            elif got != str(verdict):
+                continue
+        if mark and not want_sup:
+            if mark == "疑似加线":
+                if not card.get("_addline"):
+                    continue
+            elif mark == "重复":
+                if not card.get("_duplicate"):
+                    continue
+        out.append(card)
+    return out
+
+
+
+
 # 每类坑的写法指令（2026-11-26）：吸收时贴在每组前面，模型照着写就不用猜。
 PIT_WRITING_HINTS = {
     "薄": ("把选中的填法按递进（第一次到最后一次）展开写进这一段；至少 3 步；"
@@ -2269,7 +3218,7 @@ _OFF_PIT_HINT = ("接入已有情节，用现有人物收束，不另起支线�
 
 
 def render_feedback(cards: list[dict], device: str = "", base: str = "",
-                    spots=None) -> str:
+                    spots=None, judge_note: str = "") -> str:
     """把选中的点子渲染成 `synopsis_iter` 的 feedback。
 
     2026-11-26 起**按坑分组**（设计文档 §5.4.1）：每组前面写清这一类坑该怎么写，
@@ -2277,8 +3226,12 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
     `spots` 缺省时退回旧行为（按落点分组）——老批次、老测试不受影响。
 
     落点为空时把「所有已有段落」都算可动范围——否则模型会以为哪儿都不许碰。
+
+    `judge_note`（2026-11-27 二期 B）：老板**编辑过**的裁判汇总，原样贴在卡片之前。
+    它是最硬的方向指令（哪条采纳、哪条否决、哪个坑还缺），所以放在最前面；
+    空串 = 不注入（一期路径与「没请裁判」的批次行为完全不变）。
     """
-    cards = [c for c in (cards or []) if c]
+    cards = [c for c in (cards or []) if c and not is_superseded_card(c)]
     if not cards:
         return ""
     spots_data = normalize_spots(spots) if spots else {"core": "", "keep": "", "pits": []}
@@ -2426,8 +3379,14 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
     rules.append("5. 薄处坑必须写成至少 3 步递进（每步有时间或手段上的推进），"
                  "不许一句「受刑更惨烈」带过。")
     rules.append("6. 不得新增有名有姓的角色；不得另起支线。")
+    note_block = ""
+    note_text = str(judge_note or "").strip()
+    if note_text:
+        # 老板编辑过的裁判汇总：放在卡片之前，当作最硬的方向指令
+        note_block = "【裁判汇总（老板已编辑）】\n" + note_text + "\n\n"
     return ("请把下面 " + str(n) + " 个填法吸收进总纲。这是增量修改，不是重写。\n\n"
-            "【必须遵守】\n" + "\n".join(rules) + "\n\n" + "\n\n".join(blocks))
+            + note_block
+            + "【必须遵守】\n" + "\n".join(rules) + "\n\n" + "\n\n".join(blocks))
 
 
 # =====================================================================
@@ -2529,9 +3488,10 @@ def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
 
     返回 `[{"id","title","kind","ok","reasons":[...]}]`；**只核对真的选了填法的坑**
     （没选填法的坑本来就没打算动，不参与验收）。一期只标红、不自动重写。
+    **已撤回的卡不参与验收**（2026-11-27 二期 B）：它不该被吸收，更不该被判「填上了」。
     """
     pits = [p for p in (pits or []) if p]
-    cards = [c for c in (cards or []) if c]
+    cards = [c for c in (cards or []) if c and not is_superseded_card(c)]
     if not pits or not cards:
         return []
     by_pit: dict[str, list[dict]] = {}

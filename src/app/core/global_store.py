@@ -162,6 +162,11 @@ _IDEA_ITEM_WRITE = frozenset({
     "issues_json", "history_json", "merged_from", "selectable", "selected", "applied",
     "global_card_id",
 })
+# 群聊消息（2026-11-26 二期 A）：content 是完整原文，白名单之外的字段一律不写。
+_IDEA_MESSAGE_WRITE = frozenset({
+    "role", "officer_id", "profile_id", "profile_name", "profile_model",
+    "content", "items_json", "eval_json", "meta_json", "tokens", "cost_json",
+})
 
 
 def _json_or_text(key: str, value):
@@ -1717,6 +1722,39 @@ class GlobalStore:
         else:
             cur = self._exec("DELETE FROM idea_items WHERE batch_id=?", (int(batch_id),))
         return cur.rowcount or 0
+
+    # --- 群聊消息（2026-11-26 二期 A） ---
+    #
+    # 只增不改不删：聊天记录是「后续成员与裁判看过的原文」的证据链，
+    # 删一条就等于让上下文与库里对不上（老板明确要求不删消息）。
+
+    def idea_message_add(self, batch_id: int, data: dict) -> int:
+        """追加一条聊天消息，返回 id。`content` 必须是完整原文。"""
+        allowed = {k: _json_or_text(k, v) for k, v in (data or {}).items()
+                   if k in _IDEA_MESSAGE_WRITE}
+        if not allowed:
+            return 0
+        cols = ["batch_id"] + list(allowed.keys()) + ["created_at"]
+        params = [int(batch_id)] + list(allowed.values()) + [db.now()]
+        cur = self._exec(
+            f"INSERT INTO idea_messages({','.join(cols)}) "
+            f"VALUES({','.join('?' * len(cols))})", params)
+        return int(cur.lastrowid or 0)
+
+    def idea_messages(self, batch_id: int) -> list[dict]:
+        """按时间顺序列出这一批的全部消息（不截断、不过滤）。"""
+        return self._rows(
+            "SELECT * FROM idea_messages WHERE batch_id=? ORDER BY id", (int(batch_id),))
+
+    def idea_message_update(self, message_id: int, **kw) -> None:
+        """局部更新（裁判结果回写、补花费明细用）。"""
+        data = {k: _json_or_text(k, v) for k, v in (kw or {}).items()
+                if k in _IDEA_MESSAGE_WRITE}
+        if not data:
+            return
+        sets = ", ".join(f"{k}=?" for k in data)
+        self._exec(f"UPDATE idea_messages SET {sets} WHERE id=?",
+                   list(data.values()) + [int(message_id)])
 
     # ---------- 维护 ----------
 

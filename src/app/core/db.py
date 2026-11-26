@@ -615,6 +615,29 @@ CREATE TABLE IF NOT EXISTS idea_items (
   created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_idea_items_batch ON idea_items(batch_id, officer_id);
+
+-- 群聊审议的完整消息（2026-11-26 二期 A）
+-- 与 idea_items 分开的理由：卡片有 20000 字 raw_text 的历史截断，而聊天正文
+-- **必须逐字完整**（后续每位成员与裁判都要读原文，不摘要、不折叠）。
+-- content 存模型原始输出全文；items_json / eval_json / meta_json 只是**解析结果**，
+-- 解析失败也不丢原文（前端读 content 显示原文 + 错误气泡）。
+CREATE TABLE IF NOT EXISTS idea_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id     INTEGER NOT NULL,
+  role         TEXT NOT NULL DEFAULT 'member',  -- member / author / judge / system
+  officer_id   TEXT NOT NULL DEFAULT '',        -- 成员 id（m1/m2…）；author/judge 可空
+  profile_id   INTEGER NOT NULL DEFAULT 0,
+  profile_name TEXT NOT NULL DEFAULT '',
+  profile_model TEXT NOT NULL DEFAULT '',
+  content      TEXT NOT NULL DEFAULT '',        -- 完整原文，绝不截断
+  items_json   TEXT NOT NULL DEFAULT '[]',      -- 本条解析出的卡片（public_card 列表）
+  eval_json    TEXT NOT NULL DEFAULT '[]',      -- E 行：对前面建议的评析
+  meta_json    TEXT NOT NULL DEFAULT '{}',      -- 坑 / 截断标记 / 失败归因 / 引用 / 花费明细
+  tokens       INTEGER NOT NULL DEFAULT 0,
+  cost_json    TEXT NOT NULL DEFAULT '{}',      -- {"元":0.02}：不同档案币种不混算
+  created_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_idea_messages_batch ON idea_messages(batch_id, id);
 """
 
 
