@@ -983,6 +983,7 @@ class GlobalStore:
         self._upgrade_prose_rewrite_identity()
         self._upgrade_prose_rewrite_deletion_prompt()
         self._upgrade_prose_rewrite_dialogue_prompt()
+        self._upgrade_prose_rewrite_neutral_prompt()
         self._upgrade_volume_chapters_iter_prompt()
         self._upgrade_iter_templates()
 
@@ -1071,8 +1072,8 @@ class GlobalStore:
         把仍是那份 v2 全文的行升级成现行默认（v3）；用户自定义过的不动——
         与 _upgrade_prose_rewrite_deletion_prompt 同纪律。不改 schema。
 
-        收敛：三个升级方法各匹配一代基准（v0/v1/v2），目标态都是同一个 v3
-        （动态取 DEFAULT_ROLES），且 v3 与三份基准全文都不相等 → 任一命中后
+        收敛：四个升级方法各匹配一代基准（v0/v1/v2/v3），目标态都是同一个现行默认
+        （动态取 DEFAULT_ROLES），且它与四份基准全文都不相等 → 任一命中后
         其余全部跳过，调用顺序无关，第二次启动幂等。
         """
         from .sysprompts import PROSE_REWRITE_PRE_DIALOGUE_PROMPT
@@ -1085,6 +1086,28 @@ class GlobalStore:
         if not row:
             return
         if (row.get("system_prompt") or "") == PROSE_REWRITE_PRE_DIALOGUE_PROMPT:
+            self._exec("UPDATE task_routes SET system_prompt=?"
+                       " WHERE role='prose_rewrite'", (new_prompt,))
+
+    def _upgrade_prose_rewrite_neutral_prompt(self) -> None:
+        """prose_rewrite 改法不设限存量升级（幂等，2026-11-26）。
+
+        11-11 晚对白令之后的默认系统提示词（v3）写着「按任务指令放心删；
+        拿不准就删」，与本次「删/改/增平等、效果说了算、补笔墨只限表达层」
+        正面冲突；老库这行不会随种子更新，且 system 层的旧偏向不能只靠
+        user 层硬压。把仍是那份 v3 全文的行升级成现行默认（v4）；用户自定义过的
+        不动——与 _upgrade_prose_rewrite_dialogue_prompt 同纪律。不改 schema。
+        """
+        from .sysprompts import PROSE_REWRITE_PRE_NEUTRAL_PROMPT
+        cur = DEFAULT_ROLES.get("prose_rewrite")
+        if not cur:
+            return
+        _name, _temp, new_prompt = cur
+        row = self._one("SELECT system_prompt FROM task_routes"
+                        " WHERE role='prose_rewrite'")
+        if not row:
+            return
+        if (row.get("system_prompt") or "") == PROSE_REWRITE_PRE_NEUTRAL_PROMPT:
             self._exec("UPDATE task_routes SET system_prompt=?"
                        " WHERE role='prose_rewrite'", (new_prompt,))
 
