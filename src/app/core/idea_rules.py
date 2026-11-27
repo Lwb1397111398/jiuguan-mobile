@@ -2535,6 +2535,83 @@ def superseded_message_ids(messages) -> set[int]:
 
 
 
+# ---------- 轮次（2026-11-27 三期）----------
+#
+# 一轮 = 全部成员各说一次 + 裁判判一次。「再来一轮」从第 1 位重新开始，
+# **上下文一条不清**：新成员拿到前面每一轮的全部原文（含每轮裁判结论），
+# 不摘要、不折叠、不设条数上限；卡片继续累积，旧结论一条不丢。
+#
+# 数据只靠 `meta_json["round"]`（从 1 起）——零 schema 变更，旧消息没有这个键
+# 就当第 1 轮（那时确实只有一轮）。
+
+CHAT_ROUND_MAX = 999     # 纯防御：meta 里写了离谱数字也不认（不是业务上限）
+
+
+def chat_round_of(msg) -> int:
+    """这条消息属于第几轮。旧消息没有 `meta.round` → 1。"""
+    raw = _safe_int(_msg_meta(msg or {}).get("round"), 1)
+    return max(1, min(CHAT_ROUND_MAX, raw or 1))
+
+
+def chat_current_round(messages) -> int:
+    """当前是第几轮 = **未撤回**消息里最大的 round（没有消息 → 1）。
+
+    已撤回的发言不算：从第 1 轮裁判处重跑后，第 2 轮那几条都撤回了，
+    当前轮次必须回到第 1 轮，否则会白开一个第 3 轮。
+    """
+    best = 1
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") == "system":
+            continue
+        if is_superseded_msg(msg):
+            continue
+        best = max(best, chat_round_of(msg))
+    return best
+
+
+def chat_round_has_judge(messages, round_no: int = 0) -> bool:
+    """这一轮有没有**未撤回**的裁判结论（缺省 = 当前轮）。"""
+    rnd = int(round_no or 0) or chat_current_round(messages)
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") != "judge":
+            continue
+        if is_superseded_msg(msg):
+            continue
+        if chat_round_of(msg) == rnd:
+            return True
+    return False
+
+
+def chat_pending_round(messages) -> int:
+    """下一条成员发言属于第几轮。
+
+    本轮还没有裁判 → 留在本轮（成员可以接着补）；本轮已经判完 → 开下一轮。
+    「请裁判」永远留在当前轮（裁判不自己往下一轮跳）。
+    """
+    cur = chat_current_round(messages)
+    return cur + 1 if chat_round_has_judge(messages, cur) else cur
+
+
+def chat_round_cost(messages, round_no: int = 0) -> dict:
+    """某一轮的花费（按币种分组，绝不混算）。缺省 = 当前轮。
+
+    数据源与左栏「总花费」同一份（`idea_messages.cost_json`），
+    所以「本轮 + 之前各轮 = 总花费」永远对得上。
+
+    **已撤回的消息也算钱**：那一次调用真的发出去了、真的扣了费，
+    只是它的内容不再进上下文（2026-11-27 三期）。
+    """
+    rnd = int(round_no or 0) or chat_current_round(messages)
+    total: dict = {}
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") == "system":
+            continue
+        if chat_round_of(msg) != rnd:
+            continue
+        total = merge_chat_cost(total, chat_cost(msg.get("cost_json")))
+    return total
+
+
 def _msg_who(msg: dict) -> str:
     """消息头里的发言者：「第 2 位成员 · 乙模型」/「老板插话」/「裁判」。"""
     role = str((msg or {}).get("role") or "member")
@@ -2611,7 +2688,8 @@ def format_chat_timeline(messages, *, exclude_ids=None) -> tuple[str, list[int]]
             skipped.append(n)
             continue
         quote = _quote_block(msg)
-        block = f"【第 {n} 条 · {_msg_who(msg)}】\n{content}"
+        # 条号 + 轮次 + 发言者：同一轮的边界一眼可见，旧轮原文照样逐字在后面
+        block = (f"【第 {n} 条 · 第 {chat_round_of(msg)} 轮 · {_msg_who(msg)}】\n{content}")
         if quote:
             block += "\n" + quote
         blocks.append(block)
@@ -2709,7 +2787,7 @@ def format_cards_for_judge(cards) -> str:
 def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
                       member_count: int = 1, base: str = "", spots=None,
                       messages=None, cards=None, exclude_ids=None,
-                      focus: str = "") -> str:
+                      focus: str = "", round_no: int = 1) -> str:
     """渲染群聊任务：主提示词（可被老板整段改）+ **程序追加的输出格式协议**。
 
     护栏（与一期 `render_officer_task` 同款，且更严）：自定义模板漏写
@@ -2721,9 +2799,14 @@ def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
     `focus` = **这一位**成员的重点（老板指定）。它由程序追加在协议之前，
     **只给成员、绝不给裁判**，也绝不写进主提示词模板——写进模板就成了全员共用，
     等于替所有人下了同一条指令（2026-11-27 二期 B）。
+
+    `round_no`（2026-11-27 三期）：第几轮。只在第 2 轮起追加一行程序说明
+    （「前面每一轮的全部发言与裁判结论都在上面」）——它不是内容限制，
+    也不改模板；第 1 轮提示词与二期完全一致。
     """
     from . import task_templates as tt
     is_judge = str(role or "") == "judge"
+    rnd = max(1, min(CHAT_ROUND_MAX, _safe_int(round_no, 1) or 1))
     data = normalize_spots(spots, max_pits=None, max_checked=None)
     prior_text, _skipped = format_chat_timeline(messages, exclude_ids=exclude_ids)
     author_text = format_author_block(messages, exclude_ids=exclude_ids)
@@ -2760,6 +2843,12 @@ def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
             text = tt.fill_placeholders(builtin, **params)
     note = CHAT_FORMAT_JUDGE if is_judge else CHAT_FORMAT_MEMBER
     blocks = [text.rstrip()]
+    if rnd > 1:
+        # 只说明「这是第几轮、前面原文都在上面」——不加任何内容限制、不摘要
+        blocks.append(
+            f"【轮次】第 {rnd} 轮：本房间前面已经开过 {rnd - 1} 轮，每一轮的**全部发言**"
+            "与当轮裁判结论都原文在上面的时间线里（未摘要、未折叠）。"
+            "你可以接着已有结论往下挖，也可以推翻前面某一轮的判断。")
     focus_text = "" if is_judge else _focus_text(focus)
     if focus_text:
         blocks.append("【这位成员的重点（老板指定）】\n" + focus_text)
@@ -3003,14 +3092,61 @@ def parse_verdicts(text: str, card_count: int = 0) -> dict:
     return out
 
 
-def apply_verdicts(cards: list[dict], verdicts: dict | list) -> dict:
-    """把裁判结论贴到卡片上（`_verdict` / `_verdict_reason` / 合并走 `_merged_into`）。"""
+VERDICT_HISTORY_MAX = 20      # 每张卡最多记多少轮结论（防 card_json 无限膨胀）
+
+
+def _verdict_history(card: dict) -> list:
+    """卡片上「历轮裁判结论」的副本（坏数据当空表，永不抛）。"""
+    raw = (card or {}).get("_verdict_history")
+    if not isinstance(raw, list):
+        return []
+    return [dict(x) for x in raw if isinstance(x, dict)]
+
+
+def _remember_verdict(card: dict, *, round_no: int, verdict: str, reason: str,
+                      into: int) -> None:
+    """把这一轮结论追加进历史；同一轮重复裁定覆盖该轮那一条（不堆积）。"""
+    hist = _verdict_history(card)
+    rnd = int(round_no or 0)
+    if rnd:
+        hist = [h for h in hist if _safe_int(h.get("round"), 0) != rnd]
+    hist.append({"round": rnd, "verdict": str(verdict or ""),
+                 "reason": str(reason or ""), "into": int(into)})
+    card["_verdict_history"] = hist[-VERDICT_HISTORY_MAX:]
+
+
+def apply_verdicts(cards: list[dict], verdicts: dict | list, *,
+                   round_no: int = 0) -> dict:
+    """把裁判结论贴到卡片上（`_verdict` / `_verdict_reason` / 合并走 `_merged_into`）。
+
+    2026-11-27 三期：
+    - `round_no` 记进 `_verdict_round`（**最新一轮为准**），并追加 `_verdict_history`；
+    - **没被这一轮点到的卡保留上一次结论**（从历史最后一条恢复）——裁判只写
+      「清单里有的编号」，没提到不等于改判，旧轮结论不能凭空消失。
+    """
     cards = list(cards or [])
     data = verdicts if isinstance(verdicts, dict) else {"verdicts": verdicts or []}
-    for card in cards:
+    for i, card in enumerate(cards):
         for key in ("_verdict", "_verdict_reason", "_merged_into",
-                    "_merge_target", "_merge_reason"):
+                    "_merge_target", "_merge_reason", "_verdict_round"):
             card.pop(key, None)
+        # 先把上一轮（或更早）的结论挂回去，这一轮点到的会在下面覆盖
+        hist = _verdict_history(card)
+        if not hist:
+            continue
+        last = hist[-1]
+        kind = str(last.get("verdict") or "")
+        if kind not in CHAT_VERDICTS:
+            continue
+        card["_verdict"] = kind
+        card["_verdict_reason"] = str(last.get("reason") or "")
+        card["_verdict_round"] = _safe_int(last.get("round"), 0)
+        into = _safe_int(last.get("into"), -1)
+        if kind == "合并" and 0 <= into < len(cards) and into != i:
+            card["_merged_into"] = into
+            card["_merge_target"] = _card_identity(cards[into])
+            card["_merge_reason"] = str(last.get("reason") or "")
+
     counts = {"采纳": 0, "否决": 0, "合并": 0, "ignored": 0}
     for item in data.get("verdicts") or []:
         idx = _safe_int((item or {}).get("idx"), -1)
@@ -3021,21 +3157,28 @@ def apply_verdicts(cards: list[dict], verdicts: dict | list) -> dict:
         if kind not in CHAT_VERDICTS:
             counts["ignored"] += 1
             continue
-        cards[idx]["_verdict"] = kind
-        cards[idx]["_verdict_reason"] = str((item or {}).get("reason") or "")
+        card = cards[idx]
+        reason = str((item or {}).get("reason") or "")
+        into = _safe_int((item or {}).get("into"), -1)
+        card["_verdict"] = kind
+        card["_verdict_reason"] = reason
+        card["_verdict_round"] = _safe_int(round_no, 0)
         counts[kind] += 1
         if kind == "合并":
-            into = _safe_int((item or {}).get("into"), -1)
             if 0 <= into < len(cards) and into != idx:
-                cards[idx]["_merged_into"] = into
-                cards[idx]["_merge_target"] = _card_identity(cards[into])
-                cards[idx]["_merge_reason"] = str((item or {}).get("reason") or "")
+                card["_merged_into"] = into
+                card["_merge_target"] = _card_identity(cards[into])
+                card["_merge_reason"] = reason
             else:
-                cards[idx].pop("_merged_into", None)
-                cards[idx].pop("_merge_target", None)
+                card.pop("_merged_into", None)
+                card.pop("_merge_target", None)
                 counts["合并"] -= 1
                 counts["ignored"] += 1
+                into = -1
+        _remember_verdict(card, round_no=round_no, verdict=kind,
+                          reason=reason, into=into)
     counts["verdicts"] = len(data.get("verdicts") or [])
+    counts["round"] = _safe_int(round_no, 0)
     return counts
 
 
