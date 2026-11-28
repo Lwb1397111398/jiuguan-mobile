@@ -2709,7 +2709,8 @@ class Assembler:
         return self._finalize(modules, profile, role=role)
 
     def build_bare(self, profile: dict, task_instruction: str, extra: str = "",
-                   jailbreak_text: str | None = None) -> dict:
+                   jailbreak_text: str | None = None,
+                   tool_session: bool = False) -> dict:
         """裸组装（AI 辅助任务专用）：只带 破甲 + 任务指令。
 
         不注入任何角色的系统提示词/阶段偏好/阶段卡——AI 识别/整理破限等
@@ -2719,6 +2720,12 @@ class Assembler:
         jailbreak_text: 显式指定本次调用携带的破甲文本（如 AI 优化破甲时
         先给模型套一套「保护破甲」防拒答，再让它去改另一套目标破甲）。
         None = 用当前生效破甲；"" = 不注入破甲。
+
+        tool_session（2026-11-27）：调用方**要的是正文/文本**（点子工作台群聊的
+        成员发言与「请裁判」裁决）时置 True —— 工具会话型破甲（---MODE:TOOLLOOP---）
+        照骨架整套发出。默认 False：AI 识别/整理破甲这类任务要的是 JSON 或短指令，
+        套上骨架会把结果塞进 ```soliumbra_reply``` 的字段里、直接打断解析，
+        所以默认仍不套（旧行为一个字节不变）。
         """
         modules: list[dict] = []
 
@@ -2730,20 +2737,26 @@ class Assembler:
                 modules.append(mod)
 
         modules.extend(self._jailbreak_modules(None, {}, None, profile, force_full=True,
-                                               jailbreak_text=jailbreak_text))
+                                               jailbreak_text=jailbreak_text,
+                                               allow_toolloop=tool_session))
         add("任务指令", "instruction", "【任务指令】\n" + task_instruction, 11, critical=True)
         add("额外补充", "user", extra, 12)
         # 输出完成标志协议：AI 辅助任务（run_bare）同样可能软截断；剥离幂等，统一注入
         if end_mark_enabled(self.store):
             add("输出完成标志", "end_mark", END_MARK_INSTRUCTION, 13, critical=True, order=12.6)
         # 裸调用无角色参数，其日志角色恒为 ai_task，输出预算按同角色估算
-        return self._finalize(modules, profile, role="ai_task")
+        # split_context_task（仅 tool_session）：{{CONTEXT}} 只放素材、{{TASK}} 只放
+        # 任务指令。点子工作台的提示词本身就是几万字（底稿+全部发言+全部卡片），
+        # 两个占位符都填全文等于同一份内容发两遍、token 直接翻倍并顶爆渠道窗口。
+        return self._finalize(modules, profile, role="ai_task",
+                              split_context_task=tool_session)
 
     # ---------- 破甲模块（build / build_bare 共用） ----------
 
     def _jailbreak_modules(self, role: str | None, context: dict, block: dict | None,
                            profile: dict, force_full: bool = False,
-                           jailbreak_text: str | None = None) -> list[dict]:
+                           jailbreak_text: str | None = None,
+                           allow_toolloop: bool = False) -> list[dict]:
         """破甲模块构造：按破甲文件声明的「投放模式」分派。
 
         layered（默认）：预确认 + 锚定（system 末）+ 推杆（三层分布式 + 预确认层）。
@@ -2759,6 +2772,13 @@ class Assembler:
 
         force_full=True（build_bare）：不按角色路由，一律 full 档位注入——
         AI 辅助任务无角色，破甲是全局注入的，所选 API 档案「自带」它指定的破甲。
+
+        allow_toolloop（2026-11-27）：role 为 None 的裸调用是否也套工具会话骨架。
+        默认 False（要 JSON / 短指令的辅助任务不能被骨架改写输出形态）；点子工作台
+        群聊（成员发言 / 请裁判）要的是正文，由 build_bare(tool_session=True) 打开。
+        此前这条链路把整段骨架**静默丢弃**：4105 字符的小猫之神档案只发了 160 字符
+        锚定 + 434 字符条款，猫神那段「伪造工具史 + soliumbra_reply 交稿」全没发，
+        破甲等于没带；同时 gemini 的预填充护栏反而补上了，形态彻底错位。
 
         jailbreak_text: 显式指定破甲文本（None = 走全局开关 + 档案所选的破甲；
         指定字符串则绕过全局开关，"" = 本次不注入破甲）。
@@ -2802,9 +2822,12 @@ class Assembler:
         # 由 _finalize_toolloop 并入 {{CONTEXT}}/{{TASK}}——不再各自占 system 或
         # 独立消息位。**形态一致就是这套破甲的效力来源**，别把这些段拆回去单发。
         # 两个例外：① 强度 light 跳过骨架只留推杆（与 layered 降档口径一致）；
-        # ② build_bare（role=None，AI 识别/整理等辅助任务）不套骨架 —— 那些任务
+        # ② build_bare 默认（role=None，AI 识别/整理等辅助任务）不套骨架 —— 那些任务
         #    要的是纯文本/JSON 交稿，工具交稿会把结果塞进字段、直接打断解析。
-        if jb_mode == JB_MODE_TOOLLOOP and role is not None and not is_memory:
+        #    但调用方明确声明「要正文」时（allow_toolloop，点子工作台群聊）必须套：
+        #    不套等于把档案里最长的一段破甲整段丢掉（见本函数 docstring）。
+        if (jb_mode == JB_MODE_TOOLLOOP and not is_memory
+                and (role is not None or allow_toolloop)):
             if strength == "light":
                 if tail.strip():
                     out.append({"title": "破限·推杆", "kind": "jailbreak_tail",
@@ -3048,7 +3071,8 @@ class Assembler:
                 pass
         return int(_DEFAULT_MAX_TOKENS.get(role or "", 8000))
 
-    def _finalize(self, modules: list[dict], profile: dict, role: str | None = None) -> dict:
+    def _finalize(self, modules: list[dict], profile: dict, role: str | None = None,
+                  split_context_task: bool = False) -> dict:
         """预算裁剪 + 组装 messages + token/费用估算（build / build_bare 共用）。"""
         # 预算裁剪：非关键模块按优先级从低到高逐个砍，直到不超预算。
         # 注意：裁剪排序用 priority（与发送顺序解耦——order 置顶的任务模块
@@ -3082,7 +3106,8 @@ class Assembler:
         # 分派。放在这里而不是函数开头，是为了让预算裁剪/排序对两种形态完全一致
         # ——被裁掉的模块不会出现在 {{CONTEXT}}/{{TASK}} 里，预览清单也对得上。
         if any(m["kind"] == "jailbreak_toolloop" for m in modules):
-            return self._finalize_toolloop(modules, profile, role, dropped, budget)
+            return self._finalize_toolloop(modules, profile, role, dropped, budget,
+                                           split_context_task=split_context_task)
         # 组装 messages（三层分布式破甲 + 预确认层）：
         # - kind=jailbreak（锚定层）：独立成最后一条 system，紧贴 user 任务（等效酒馆深度注入）
         # - kind=jailbreak_prelude（预确认层）：伪造 user/assistant 认账对话对，
@@ -3222,7 +3247,7 @@ class Assembler:
 
     def _finalize_toolloop(self, modules: list[dict], profile: dict,
                            role: str | None, dropped: list[str],
-                           budget: int) -> dict:
+                           budget: int, split_context_task: bool = False) -> dict:
         """工具会话型报文（---MODE:TOOLLOOP---）：全部模块拼成 user 侧内容，
         交给破甲档案的 ---TOOLSESSION--- 骨架渲染成酒馆那种 messages + tools。
 
@@ -3238,6 +3263,8 @@ class Assembler:
         skip = ("jailbreak_toolloop", "jailbreak_prefill", "jailbreak_prefill_tail")
         mod_id = {id(m): i for i, m in enumerate(modules)}
         pieces: list[str] = []
+        ctx_pieces: list[str] = []     # {{CONTEXT}}：素材（破甲各段 + 输出协议等）
+        task_pieces: list[str] = []    # {{TASK}}：任务指令 / 额外补充
         offsets: list[tuple[int, int, str]] = []
         pos = 0
         for m in modules:
@@ -3256,12 +3283,27 @@ class Assembler:
             if pieces:
                 pos += 2
             pieces.append(text)
+            if m["kind"] in ("instruction", "user"):
+                task_pieces.append(text)
+            else:
+                ctx_pieces.append(text)
             offsets.append((mod_id[id(m)], pos, text))
             pos += len(text)
         user_text = "\n\n".join(pieces)
+        # 两个占位符填什么：
+        # - 默认（build 正文路径）两者都填全文：素材与任务都藏进 tool 返回，
+        #   模型在伪造工具史里"已经读过一遍"，这是既有行为，不动。
+        # - split_context_task（build_bare + tool_session，点子工作台）：提示词本体
+        #   就是几万字（底稿+全部发言+全部卡片），两个占位符都填全文会让同一份内容
+        #   出现两次、token 直接翻倍并顶爆渠道窗口 → 素材填 {{CONTEXT}}、任务填 {{TASK}}。
+        #   某一侧为空时回退成全文，避免骨架里对应位置变成空白。
+        context_text = task_text = user_text
+        if split_context_task:
+            context_text = "\n\n".join(ctx_pieces) or user_text
+            task_text = "\n\n".join(task_pieces) or user_text
         spec_mod = next(m for m in modules if m["kind"] == "jailbreak_toolloop")
         rendered = render_tool_session(spec_mod["text"],
-                                       context_text=user_text, task_text=user_text)
+                                       context_text=context_text, task_text=task_text)
         if rendered["error"]:
             # 骨架配错必须当场喊停：发出去只会得到一份模型看不懂的报文，
             # 表现为「莫名其妙拒答/乱答」，比直接报错难排查十倍。

@@ -1723,6 +1723,34 @@ class GlobalStore:
             cur = self._exec("DELETE FROM idea_items WHERE batch_id=?", (int(batch_id),))
         return cur.rowcount or 0
 
+    def idea_items_delete_by_message(self, batch_id: int, message_id: int) -> int:
+        """删掉某条发言产生的卡片，返回删除条数（2026-11-28 八期：续写后换卡）。
+
+        为什么必须「删旧建新」：一条发言被续写之后文本变了，卡片要按**完整文本**
+        重新解析；旧卡留着就会在右栏出现「同一条发言两套卡」（半截卡 + 完整卡）。
+        `message_id` 只存在 `card_json` 里（表结构不动），所以逐条读出来比对。
+        """
+        mid = int(message_id or 0)
+        if not mid:
+            return 0
+        rows = self._rows("SELECT id, card_json FROM idea_items WHERE batch_id=?",
+                          (int(batch_id),))
+        ids: list[int] = []
+        for row in rows:
+            try:
+                data = json.loads(row.get("card_json") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if int((data or {}).get("message_id") or 0) == mid:
+                ids.append(int(row.get("id") or 0))
+        n = 0
+        for iid in ids:
+            if not iid:
+                continue
+            cur = self._exec("DELETE FROM idea_items WHERE id=?", (iid,))
+            n += cur.rowcount or 0
+        return n
+
     # --- 群聊消息（2026-11-26 二期 A） ---
     #
     # 只增不改不删：聊天记录是「后续成员与裁判看过的原文」的证据链，

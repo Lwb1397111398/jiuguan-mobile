@@ -3598,7 +3598,8 @@ class Pipeline:
                  stream: bool = False, on_chunk=None, stop_event=None,
                  max_tokens: int | None = None, temperature: float | None = None,
                  on_thinking=None, jailbreak_text: str | None = None,
-                 extra: str = "", continue_round: bool = False) -> dict:
+                 extra: str = "", continue_round: bool = False,
+                 tool_session: bool = False) -> dict:
         """裸调用（AI 辅助任务专用）：直接按所选档案发送，不走角色路由。
 
         请求只带 破甲 + 任务指令，不携带任何角色的系统提示词/
@@ -3610,12 +3611,17 @@ class Pipeline:
         extra: 用户额外要求 / 拒答重试强化推杆，作为「额外补充」模块追加
         （此前被漏传：预览对话框填写的额外要求与 retry 的 REFUSAL_RETRY_EXTRA
         对裸调用一律丢失，静默不发）。
+        tool_session: 调用方要的是**正文**（点子工作台群聊成员发言 / 请裁判）→
+        真发出工具会话型破甲（---MODE:TOOLLOOP---）的整套骨架。默认 False：
+        JSON / 短指令类辅助任务套上骨架会被改成工具字段交稿，解析直接断。
+        见 Assembler.build_bare 的同名参数。
         """
         t0 = time.time()
         build = None
         try:
             build = self.assembler.build_bare(profile, task_instruction, extra=extra,
-                                              jailbreak_text=jailbreak_text)
+                                              jailbreak_text=jailbreak_text,
+                                              tool_session=tool_session)
             temp = None if temperature is None else float(temperature)
             return self._complete_and_log(build, profile, "ai_task", temp, t0,
                                           stream=stream, on_chunk=on_chunk,

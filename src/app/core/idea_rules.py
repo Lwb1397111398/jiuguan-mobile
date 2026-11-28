@@ -227,56 +227,13 @@ for _pstd, _pnames in _PIT_KEY_ALIASES.items():
 # 默认配置
 # =====================================================================
 
-DEFAULT_OFFICERS = [
-    # 2026-11-25 去角色：不再按「路线」分工，只按模型分路（内部仍叫 officer，界面叫「模型/路」）。
-    # name/lane 只为旧数据兼容保留，新配置不再写。
-    {"id": "of_1", "enabled": True, "profile_id": 0,
-     "fallback_profile_id": 0, "count": 10},
-    {"id": "of_2", "enabled": True, "profile_id": 0,
-     "fallback_profile_id": 0, "count": 10},
-    {"id": "of_3", "enabled": True, "profile_id": 0,
-     "fallback_profile_id": 0, "count": 10},
-    {"id": "of_4", "enabled": True, "profile_id": 0,
-     "fallback_profile_id": 0, "count": 10},
-]
 
+# 2026-11-27：旧版流水线（多路并发 / 汇总官 / 每坑 N 条 / 禁用套路 / 报账）
+# 已整体删除，这里只留群聊仍在读的两项。旧配置里多出来的键读进来直接丢弃。
 DEFAULT_WORKBENCH = {
-    "rewrite_profile_id": 0,     # 0 = 走 synopsis 角色路由
-    "repair_profile_id": 0,      # 0 = 用出坏卡最多的那路的档案
-    "digest_profile_id": 0,      # 汇总官：0 = 跟总纲角色同一个模型
-    "spot_profile_id": 0,        # 找坑模型：0 = 跟总纲角色同一个模型（它最后要写进总纲）
-    "per_pit": 3,                # 每个坑给几个填法（2/3/5）
-    "reuse_warn": 3,             # 用过几次开始红标提醒
-    "max_parallel": 2,           # 同时在跑的路数（1~4；接力想时强制 1）
-    "base_mode": "auto",         # auto / full / digest
-    "mode": "parallel",          # parallel=各想各的 / serial=接力想
-    "digest": True,              # 每波结束自动汇总一次
-    "digest_picks": 8,           # 汇总官挑几条「建议先看」（0 = 不挑）
-    "gap_inject": True,          # 把汇总官的「缺口」带进下一波（顾问建议：可关，防锁死方向）
-    "repair": False,             # 坏卡自动批量修（默认关：新校验只提醒不作废）
-    "jailbreak": True,           # 本次带破甲（各路按自己档案的破甲设置）
-    "avoid_limit": 20,           # 事前避重塞多少条历史
-    "forbid_tropes": "",         # 禁用套路由老板自己填（默认空）
+    "rewrite_profile_id": 0,     # 0 = 走 synopsis 角色路由（吸收重写用）
+    "reuse_warn": 3,             # 同一机制用过几次开始红标提醒
 }
-
-# 2026-11-25 之前的暗默认（界面无入口）。存量配置等于这段就清空——
-# 老板从没同意过这四条，不该继续偷偷卡点子。
-LEGACY_FORBID_TROPES = "幕后大反派\n梦中梦\n其实一切都是幻觉\n失忆后真相大白"
-
-# 给弱模型看的字面量 JSON 示例：照抄比读懂快得多
-SCHEMA_EXAMPLE = """[
-  {
-    "title": "不超过24字的填法名",
-    "body": "2-4 句，说清这个填法怎么落地、把坑填成什么（不超过320字）",
-    "pit": "P1（坑号；坑外点子写 0）",
-    "dir": "属于该坑的哪个方向",
-    "gain": "它让这一段多出什么效果（对着这个坑的「读者会失去什么」反过来答）",
-    "kind": "深挖 | 修补 | 加线 三选一",
-    "tags": ["2-3 个自由标签"],
-    "level": "总纲 | 情节 | 素材 三选一",
-    "scope": "整体层 或 分卷N，可留空"
-  }
-]"""
 
 # 章节级细节：点子不该管到这一层。注意**「第N卷」不拦**（那是结构层，合法）。
 _CHAPTER_DETAIL_RE = re.compile(
@@ -973,80 +930,12 @@ def merge_spots(*groups) -> dict:
     return out
 
 
-def normalize_officers(raw) -> tuple[list[dict], list[str]]:
-    """模型路配置归一。**永不抛异常**：坏 JSON 回落默认 4 路。
-
-    2026-11-25 去角色：每路只认 id/enabled/profile_id/fallback_profile_id/count/
-    temperature/max_tokens；旧配置里的 name/lane/route/focus 不再参与分工（保留 name
-    仅为旧数据展示）。count 夹 1~20；旧默认为「4 路 × 2 条」时整体提到 10 条。
-    """
-    warn: list[str] = []
-    data = raw
-    if isinstance(data, str):
-        s = data.strip()
-        if not s:
-            data = None
-        else:
-            try:
-                data = json.loads(s)
-            except (TypeError, ValueError):
-                warn.append("模型配置不是合法 JSON，已回落默认 4 路")
-                data = None
-    if isinstance(data, dict):
-        data = data.get("officers") or data.get("list") or None
-    if not isinstance(data, list) or not data:
-        if data is not None:
-            warn.append("模型配置为空或格式不对，已回落默认 4 路")
-        return [dict(o) for o in DEFAULT_OFFICERS], warn
-
-    out: list[dict] = []
-    raw_counts: list[int] = []
-    for i, item in enumerate(data, 1):
-        if not isinstance(item, dict):
-            continue
-        oid = str(item.get("id") or "").strip() or f"of_{i}"
-        try:
-            count = int(item.get("count") or 10)
-        except (TypeError, ValueError):
-            count = 10
-        count = max(1, min(20, count))
-        temp = item.get("temperature")
-        if temp in (None, "", "none", "null"):
-            temp = None
-        else:
-            try:
-                temp = float(temp)
-                temp = max(0.0, min(1.5, temp))
-            except (TypeError, ValueError):
-                temp = None
-        try:
-            max_tokens = int(item.get("max_tokens") or 0)
-        except (TypeError, ValueError):
-            max_tokens = 0
-        out.append({
-            "id": oid,
-            "name": str(item.get("name") or "").strip(),
-            "enabled": _as_bool(item.get("enabled"), True),
-            "profile_id": _safe_int(item.get("profile_id"), 0),
-            "profile_name": str(item.get("profile_name") or "").strip(),
-            "fallback_profile_id": _safe_int(item.get("fallback_profile_id"), 0),
-            "count": count,
-            "temperature": temp,
-            "max_tokens": (max_tokens if max_tokens > 0 else None),
-        })
-        raw_counts.append(count)
-    if not out:
-        warn.append("模型配置里没有可用条目，已回落默认 4 路")
-        return [dict(o) for o in DEFAULT_OFFICERS], warn
-    # 旧默认迁移：4 路 × 2 条是旧版固定默认（老板没处改出别的 2 条组合的概率极低）
-    if len(out) >= 3 and all(c == 2 for c in raw_counts):
-        for o in out:
-            o["count"] = 10
-    return out, warn
-
-
 def normalize_workbench(raw) -> dict:
-    """工作台设置归一：坏 JSON / 越界值一律回落默认，永不抛异常。"""
+    """工作台设置归一：坏 JSON / 越界值一律回落默认，永不抛异常。
+
+    只保留群聊仍在读的两项；旧版流水线的字段（模式/汇总官/每坑填法/报账）
+    在 2026-11-27 随流水线一起删除，读进来直接忽略。
+    """
     cfg = dict(DEFAULT_WORKBENCH)
     data = raw
     if isinstance(data, str):
@@ -1059,31 +948,9 @@ def normalize_workbench(raw) -> dict:
                 data = None
     if not isinstance(data, dict):
         return cfg
-    for key in ("rewrite_profile_id", "repair_profile_id", "digest_profile_id",
-                "spot_profile_id"):
-        cfg[key] = max(0, _safe_int(data.get(key), cfg[key]))
-    for key in ("reuse_warn", "avoid_limit"):
-        cfg[key] = max(1, _safe_int(data.get(key), cfg[key]))
-    # 每坑几个填法：只认 2/3/5（4 会让 3 个坑正好用满 12 条，反而给不出坑外点子）
-    per_pit = _safe_int(data.get("per_pit"), cfg["per_pit"])
-    cfg["per_pit"] = per_pit if per_pit in (2, 3, 5) else 3
-    cfg["digest_picks"] = max(0, min(12, _safe_int(data.get("digest_picks"), cfg["digest_picks"])))
-    cfg["max_parallel"] = max(1, min(4, _safe_int(data.get("max_parallel"), cfg["max_parallel"])))
-    mode = str(data.get("base_mode") or "").strip().lower()
-    cfg["base_mode"] = mode if mode in ("auto", "full", "digest") else "auto"
-    run_mode = str(data.get("mode") or "").strip().lower()
-    cfg["mode"] = "serial" if run_mode in ("serial", "接力", "chain") else "parallel"
-    cfg["repair"] = _as_bool(data.get("repair"), False)
-    cfg["digest"] = _as_bool(data.get("digest"), True)
-    cfg["gap_inject"] = _as_bool(data.get("gap_inject"), True)
-    # 「本次带破甲」也要记住：默认开，但老板关过一次就该一直关着（2026-11-25）。
-    cfg["jailbreak"] = _as_bool(data.get("jailbreak"), True)
-    tropes = data.get("forbid_tropes")
-    if isinstance(tropes, (list, tuple)):
-        tropes = "\n".join(str(t) for t in tropes)
-    if isinstance(tropes, str):
-        # 旧版暗默认整段等于默认值 → 清空（老板从没编辑过它）
-        cfg["forbid_tropes"] = "" if tropes.strip() == LEGACY_FORBID_TROPES else tropes
+    cfg["rewrite_profile_id"] = max(0, _safe_int(data.get("rewrite_profile_id"),
+                                                cfg["rewrite_profile_id"]))
+    cfg["reuse_warn"] = max(1, _safe_int(data.get("reuse_warn"), cfg["reuse_warn"]))
     return cfg
 
 
@@ -1255,55 +1122,6 @@ def refresh_signature(card: dict) -> dict:
     core, exact, shown = signature(card)
     card["sig_core"], card["sig_exact"], card["sig_text"] = core, exact, shown
     return card
-
-
-def merge_same_batch(cards: list[dict]) -> tuple[list[dict], int]:
-    """同批合并：先按 sig_exact（正文一字不差），再按「标题 + 一句话」近似（≥0.85）。
-
-    2026-11-25 加近似合并：不同模型常用不同说法讲同一件事，精确签名抓不到。
-    保留正文更长的那份；`merged_from` 记所有来源模型；`merged_approx` 标记近似合并。
-    返回 (merged_cards, 被合并掉的条数)。
-    """
-    order: list[str] = []
-    groups: dict[str, dict] = {}
-    dropped = 0
-    for card in cards or []:
-        sig = str(card.get("sig_exact") or "")
-        key = sig or f"_nosig_{len(order)}"
-        if key not in groups:
-            head = dict(card)
-            head["merged_from"] = [card.get("officer_name") or card.get("officer") or ""]
-            head["merged_count"] = 1
-            groups[key] = head
-            order.append(key)
-            continue
-        head = groups[key]
-        dropped += 1
-        _absorb_into(head, card)
-    merged = [groups[k] for k in order]
-
-    kept: list[dict] = []
-    for card in merged:
-        text = norm_text(f"{card.get('title') or ''}{card.get('one_line') or ''}")
-        target = None
-        if text:
-            for head in kept:
-                htext = norm_text(f"{head.get('title') or ''}{head.get('one_line') or ''}")
-                if not htext:
-                    continue
-                sm = difflib.SequenceMatcher(None, text, htext)
-                if sm.quick_ratio() < 0.8:
-                    continue
-                if sm.ratio() >= 0.85:
-                    target = head
-                    break
-        if target is None:
-            kept.append(card)
-            continue
-        dropped += 1
-        target["merged_approx"] = True
-        _absorb_into(target, card)
-    return kept, dropped
 
 
 def _absorb_into(head: dict, card: dict) -> None:
@@ -1725,94 +1543,6 @@ def focus_base(base: str, volume_no: int) -> str:
 # 成本预估（逐官明细 + 分币种，不同档案币种绝不混算）
 # =====================================================================
 
-def estimate_run(officers: list[dict], base: str, profiles: dict, *,
-                 overhead_chars: int = 1200, mode: str = "auto",
-                 reserve_ratio: float = DEFAULT_RESERVE_RATIO,
-                 token_ratio: float = DEFAULT_TOKEN_RATIO,
-                 out_tokens_per_card: int = 700, out_tokens_fixed: int = 300,
-                 digest_profile: dict | None = None, digest_in_chars: int = 24000,
-                 digest_out_tokens: int = 800,
-                 spot_profile: dict | None = None, spot_in_chars: int = 16000,
-                 spot_out_tokens: int = 1500) -> dict:
-    """开跑前报账：「N 次调用 · X 万字 · 约 ¥0.42」。
-
-    profiles：{profile_id: 档案 dict}。缺失档案的官按 disabled 记（不算钱）。
-    成本按档案的 `currency` 分组累加——一边人民币一边美元，直接相加没有意义。
-    `spot_profile`（找坑模型）单独记一条 `officer_id="_spots"`：它只跑一次，
-    但确实是一次调用，报账里必须算进去（每波多 1 次，约 +20%）。
-    """
-    items = []
-    by_currency: dict[str, float] = {}
-    calls = 0
-    total_chars = 0
-    for off in officers or []:
-        pid = int(off.get("profile_id") or 0)
-        prof = (profiles or {}).get(pid) or {}
-        count = int(off.get("count") or 1)
-        entry = {"officer_id": off.get("id") or "", "officer_name": off.get("name") or "",
-                 "profile_id": pid, "profile_name": prof.get("name") or off.get("profile_name") or "",
-                 "currency": prof.get("currency") or "元",
-                 "count": count, "disabled": False, "reason": "",
-                 "fed_chars": 0, "fed_mode": "", "in_tokens": 0, "out_tokens": 0, "cost": 0.0}
-        if not pid or not prof:
-            entry["disabled"] = True
-            entry["reason"] = "未选模型或档案已删除"
-            items.append(entry)
-            continue
-        fit = fit_base(base, prof, overhead_tokens=estimate_tokens("x" * overhead_chars, token_ratio),
-                       mode=mode, reserve_ratio=reserve_ratio, token_ratio=token_ratio)
-        if fit["mode"] == "disabled":
-            entry["disabled"] = True
-            entry["reason"] = fit["reason"]
-            items.append(entry)
-            continue
-        in_tok = estimate_tokens("x" * (fit["chars"] + overhead_chars), token_ratio)
-        out_tok = count * out_tokens_per_card + out_tokens_fixed
-        cost = (in_tok / 1e6 * float(prof.get("input_price") or 0)
-                + out_tok / 1e6 * float(prof.get("output_price") or 0))
-        entry.update({"fed_chars": fit["chars"], "fed_mode": fit["mode"],
-                      "in_tokens": in_tok, "out_tokens": out_tok, "cost": round(cost, 4)})
-        by_currency[entry["currency"]] = round(
-            by_currency.get(entry["currency"], 0.0) + cost, 4)
-        calls += 1
-        total_chars += fit["chars"]
-        items.append(entry)
-    if spot_profile:
-        prof = spot_profile
-        in_tok = estimate_tokens("x" * max(1000, int(spot_in_chars)), token_ratio)
-        out_tok = max(100, int(spot_out_tokens))
-        cost = (in_tok / 1e6 * float(prof.get("input_price") or 0)
-                + out_tok / 1e6 * float(prof.get("output_price") or 0))
-        cur = str(prof.get("currency") or "元")
-        items.append({"officer_id": "_spots", "officer_name": "找坑",
-                      "profile_id": int(prof.get("id") or 0),
-                      "profile_name": prof.get("name") or "",
-                      "currency": cur, "count": 0, "disabled": False, "reason": "",
-                      "fed_chars": int(spot_in_chars), "fed_mode": "full",
-                      "in_tokens": in_tok, "out_tokens": out_tok,
-                      "cost": round(cost, 4)})
-        by_currency[cur] = round(by_currency.get(cur, 0.0) + cost, 4)
-        calls += 1
-    if digest_profile:
-        prof = digest_profile
-        in_tok = estimate_tokens("x" * max(1000, int(digest_in_chars)), token_ratio)
-        out_tok = max(100, int(digest_out_tokens))
-        cost = (in_tok / 1e6 * float(prof.get("input_price") or 0)
-                + out_tok / 1e6 * float(prof.get("output_price") or 0))
-        cur = str(prof.get("currency") or "元")
-        items.append({"officer_id": "_digest", "officer_name": "汇总官",
-                      "profile_id": int(prof.get("id") or 0),
-                      "profile_name": prof.get("name") or "",
-                      "currency": cur, "count": 0, "disabled": False, "reason": "",
-                      "fed_chars": int(digest_in_chars), "fed_mode": "digest",
-                      "in_tokens": in_tok, "out_tokens": out_tok,
-                      "cost": round(cost, 4)})
-        by_currency[cur] = round(by_currency.get(cur, 0.0) + cost, 4)
-        calls += 1
-    return {"items": items, "by_currency": by_currency, "calls": calls,
-            "total_chars": total_chars}
-
-
 def fmt_cost(by_currency: dict) -> str:
     """「约 ¥0.42 ｜ $0.03」；全 0 时给「约 0」。"""
     if not by_currency:
@@ -1827,255 +1557,6 @@ def fmt_cost(by_currency: dict) -> str:
 # =====================================================================
 # 提示词渲染
 # =====================================================================
-
-def render_spots_task(store, *, base: str, goal: str = "") -> str:
-    """找坑任务（独立一次调用）。`{goal}` 是作者手写的「想挖什么」原文。"""
-    from . import task_templates as tt
-    return tt.render("synopsis_ideas_spots", store,
-                     base=(base or "").strip() or "（未提供底稿）",
-                     goal=str(goal or "").strip() or "（作者没有指定：全部由你诊断）")
-
-
-PER_PIT_HARD_MAX = 6      # 单个坑最多几个填法（方向最多 6 个，再多就是同义换词）
-
-
-def plan_pit_counts(pits, total, per_pit: int = 3, off_pit_max: int = 2) -> dict:
-    """把「每路条数上限」按坑分配。
-
-    规则（设计文档 §5.2.1）：
-    - 先给每个坑 `per_pit` 条（默认 3）；
-    - 坑数 × per_pit 超过上限时降到 2 条；还不够就每个坑 1 条，剩下的按勾选
-      顺序轮转补（先补前面的坑，每坑最多 6 条 = 方向数上限）；
-    - 还有名额才给坑外点子，每路最多 `off_pit_max` 条；
-    - **没有勾选任何坑**（跳过找坑）时不限制坑外条数——那就是原来的放开提。
-
-    返回 `{"counts": {"P1": 3, ...}, "off_pit": 2, "cards": 10, "per_pit": 3,
-    "total": 10, "short": bool, "note": ""}`。`cards` 是**实际要出的条数**：
-    模板的 `{count}` 用它——否则模型会为了凑满 10 条自己往坑外加戏。
-    """
-    pits = [p for p in (pits or []) if p]
-    total = max(0, int(total or 0))
-    per = int(per_pit or 3)
-    if per not in (2, 3, 5):
-        per = 3
-    order = [str(p.get("id") or f"P{i}") for i, p in enumerate(pits, 1)]
-    counts = {pid: 0 for pid in order}
-    out = {"counts": counts, "off_pit": 0, "cards": 0, "per_pit": per,
-           "total": total, "short": False, "note": ""}
-    if total <= 0:
-        return out
-    if not order:
-        out["off_pit"] = total
-        out["cards"] = total
-        out["note"] = "没勾选坑：按放开提"
-        return out
-    n = len(order)
-    if n > total:
-        for pid in order[:total]:
-            counts[pid] = 1
-        out["short"] = True
-        out["cards"] = total
-        out["note"] = f"条数只够挖前 {total} 个坑，其余这波先跳过"
-        return out
-    give = min(per, total // n)
-    for pid in order:
-        counts[pid] = give
-    remaining = total - give * n
-    off = min(remaining, max(0, int(off_pit_max or 0)))
-    remaining -= off
-    i = 0
-    while remaining > 0 and i < n * 40:
-        pid = order[i % n]
-        if counts[pid] < PER_PIT_HARD_MAX:
-            counts[pid] += 1
-            remaining -= 1
-        i += 1
-    out["off_pit"] = off                      # 名额不够时宁可少出，也不硬塞坑外
-    out["cards"] = sum(counts.values()) + off
-    if give < per:
-        out["note"] = f"条数有限：每个坑先给 {give} 条"
-    return out
-
-
-def render_pits_block(pits, plan: dict | None = None) -> str:
-    """坑清单 → 提案任务的 `{pits}` 块（每个坑写清 6 项 + 这波给几条）。"""
-    pits = [p for p in (pits or []) if p]
-    if not pits:
-        return ("（作者这次没有勾选坑：按上面五条硬规矩放开提，"
-                "优先把底稿里只有结论的地方写具体）")
-    counts = (plan or {}).get("counts") or {}
-    blocks: list[str] = []
-    for pit in pits:
-        pid = str(pit.get("id") or "")
-        head = f"{pid} {pit.get('kind') or '薄'} · {pit.get('title') or ''}"
-        scope = str(pit.get("scope") or "").strip()
-        n = int(counts.get(pid) or 0)
-        tail = f"（落点：{scope}）" if scope else ""
-        tail += f" → 这个坑给 {n} 条" if n else " → 这波跳过这个坑"
-        lines = [head + tail]
-        if pit.get("anchor"):
-            lines.append(f"  底稿原句：{pit['anchor']}")
-        if pit.get("lack"):
-            label = "哪里站不住" if pit.get("kind") == "理" else "现在缺什么"
-            lines.append(f"  {label}：{pit['lack']}")
-        if pit.get("effect"):
-            lines.append(f"  读者会失去什么：{pit['effect']}")
-        dirs = [str(d) for d in (pit.get("dirs") or []) if str(d).strip()]
-        if dirs:
-            lines.append("  方向：" + " / ".join(dirs))
-        blocks.append("\n".join(lines))
-    off = int((plan or {}).get("off_pit") or 0)
-    if off:
-        blocks.append(f"【坑外点子】最多 {off} 条，pit 写 0；同样要过五条硬规矩。")
-    return "\n\n".join(blocks)
-
-
-def render_officer_task(store, officer: dict, *, base: str, avoid=None, prior="",
-                        liked=None, forbid="", count: int = 0,
-                        goal="", focus="", pits="") -> str:
-    """渲染一路提案任务（2026-11-26：改成「对着坑填」，不再写路线辖区）。
-
-    **护栏**：老板自定义模板漏写 `{base}` / `{prior}` / `{avoid}` / `{pits}` 时，
-    对应内容会被整个丢掉（模型看不到底稿、看不到坑、等于回到「撒点子」）。
-    渲染后若这些内容不在结果里，就用内置默认模板重渲一次——宁可无视自定义，
-    也不能让护栏失效。
-    """
-    from . import task_templates as tt
-    cnt = int(count or officer.get("count") or 10)
-    pits_text = str(pits or "").strip()
-    params = {
-        "goal": str(goal or "").strip() or "（未指定：按你的判断，放开提）",
-        "focus": str(focus or "").strip() or "全书（不改卷数）",
-        "liked": "\n".join(liked) if liked else "（暂无）",
-        "prior": str(prior or "").strip() or "（暂无）",
-        "base": base or "",
-        "pits": pits_text or "（作者没有勾选坑：按五条硬规矩放开提）",
-        "avoid": "\n".join(avoid) if avoid else "（暂无）",
-        "count": str(cnt),
-        "schema": SCHEMA_EXAMPLE,
-        "forbid": str(forbid or "（无）"),
-    }
-    key = "synopsis_ideas"
-    text = tt.render(key, store, **params)
-    need_base = bool(base) and base not in text
-    need_prior = params["prior"] != "（暂无）" and params["prior"] not in text
-    need_avoid = params["avoid"] != "（暂无）" and params["avoid"] not in text
-    # 坑护栏：只判「有坑却没出现在报文里」——没坑时那句占位说明本来就不必出现
-    need_pits = bool(pits_text) and pits_text[:40] not in text
-    if need_base or need_prior or need_avoid or need_pits:
-        builtin = tt.TEMPLATES.get(key, "")
-        if builtin:
-            text = tt.fill_placeholders(builtin, **params)
-    return text
-
-
-def render_prior(cards, mode="parallel", profile=None, gap="", *,
-                 budget_chars: int = 24000) -> str:
-    """本批已经提过的点子（给下一路 / 下一波看）。
-
-    - 各想各的：只给「标题——一句话」（清单式，省 token，重点是别重复）；
-    - 接力想：给全文（后一路要能接着往下挖）；超预算时先保全文、其余只留标题；
-    - gap：上一波汇总官指出的缺口，放在最前面要求优先补。
-    返回 "" 表示本批还没有产出、也没有缺口。
-    """
-    cards = [c for c in (cards or []) if c]
-    head = ""
-    if gap:
-        head = "【上一波汇总官指出的缺口（优先补）】\n" + str(gap).strip()
-    if not cards:
-        return head
-    if profile:
-        budget_chars = max(4000, min(int(budget_chars),
-                                     int(context_budget(profile) * 0.3 / DEFAULT_TOKEN_RATIO)))
-    if mode == "serial":
-        # 只把**上一位模型**的点子给全文：贴着老板说的「得到上一个的上下文继续想」；
-        # 更早的只列标题——全贴会占满注意力，模型反而从开头复述（2026-11-25 顾问评审）。
-        last_id = str(cards[-1].get("officer_id") or "")
-        full, rest, used = [], [], 0
-        for i, c in enumerate(cards, 1):
-            title = str(c.get("title") or "").strip()
-            body = str(c.get("body") or c.get("mechanism") or "").strip()
-            same = (str(c.get("officer_id") or "") == last_id) if last_id else True
-            block = f"{i}. {title}\n{body}"
-            if same and used + len(block) <= budget_chars:
-                full.append(block)
-                used += len(block)
-            else:
-                rest.append(f"{i}. {title}")
-        parts = []
-        if full:
-            parts.append("【上一位模型刚提的（接着往下挖，别复述）】\n" + "\n\n".join(full))
-        if rest:
-            parts.append("【更早提过的（只列标题，别重复）】\n" + "\n".join(rest))
-        body_text = "\n\n".join(p for p in parts if p)
-    else:
-        lines = []
-        for i, c in enumerate(cards, 1):
-            title = str(c.get("title") or "").strip()
-            desc = re.sub(r"\s+", " ", str(c.get("one_line") or c.get("body") or "")).strip()[:60]
-            lines.append(f"{i}. {title}——{desc}")
-        body_text = "\n".join(lines)
-        if len(body_text) > budget_chars:
-            body_text = body_text[:budget_chars].rstrip() + "\n…（后面还有，未列出）"
-    return (head + "\n\n" + body_text).strip() if head else body_text
-
-
-def render_repair_task(store, bad_cards: list[dict], *, base: str = "",
-                       forbid: str = "", max_cards: int = 12,
-                       max_chars: int = 8000) -> str:
-    """批量修复：把不合格的卡合成**一次**调用修回来。
-
-    超过 `max_cards` 张或 `max_chars` 字只修前面那一批（剩下的保留 error 与原文，
-    绝不静默丢弃）。
-    """
-    from . import task_templates as tt
-    picked = []
-    used = 0
-    for card in bad_cards or []:
-        blob = json.dumps(_public_card(card), ensure_ascii=False)
-        if len(picked) >= max_cards or (used + len(blob) > max_chars and picked):
-            break
-        picked.append(blob)
-        used += len(blob)
-    payload = "[\n  " + ",\n  ".join(picked) + "\n]"
-    return tt.render("synopsis_ideas_repair", store,
-                     cards=payload, schema=SCHEMA_EXAMPLE,
-                     forbid=str(forbid or "（无）"), base=(base or "（未提供）")[:4000])
-
-
-def render_digest_task(store, cards, *, goal="", base="", picks=8, spots=None) -> str:
-    """汇总官任务：给编号清单（带坑号/方向/自报类型），要求逐行输出（截断不丢已判行）。
-
-    2026-11-26 起按坑收口：清单每行前面标出坑号与方向，汇总官才能「每个坑最多挑
-    3 条」并把「疑似加线」的卡用 X 行挑出来。
-    """
-    from . import task_templates as tt
-    spots = normalize_spots(spots) if spots else {"core": "", "keep": "", "pits": []}
-    lines = []
-    for i, c in enumerate(cards or [], 1):
-        title = str(c.get("title") or "").strip()
-        body = re.sub(r"\s+", " ", str(c.get("body") or c.get("mechanism") or "")).strip()[:400]
-        meta = "/".join(x for x in (str(c.get("level") or ""), str(c.get("scope") or "")) if x)
-        pit = str(c.get("pit") or "").strip()
-        # 旧卡（没有坑号/方向/类型）保持原来的「序号. 标题」样式，别给清单加噪音
-        pit_part = ""
-        if pit or c.get("dir") or c.get("kind"):
-            pit_part = (pit or "未分坑") + (f"/{c.get('dir')}" if c.get("dir") else "")
-            if c.get("kind"):
-                pit_part += f"/{c['kind']}"
-            pit_part += " "
-        head = f"{i}. {pit_part}{title}"
-        lines.append(f"{head}（{meta}）｜{body}" if meta else f"{head}｜{body}")
-    goal_text = str(goal or "").strip() or "（未指定）"
-    if spots.get("core"):
-        goal_text += f"\n本书核心：{spots['core']}"
-    if spots.get("keep"):
-        goal_text += f"\n不能动：{spots['keep']}"
-    return tt.render("synopsis_ideas_digest", store,
-                     goal=goal_text,
-                     base=(digest_base(base, 400) if base else "（未提供）")[:6000],
-                     cards="\n".join(lines) or "（没有点子）",
-                     picks=str(max(0, int(picks or 0))))
 
 
 def _valid_idx(idx: int, count: int) -> bool:
@@ -2094,94 +1575,6 @@ def _digest_idx_list(raw) -> list[int]:
         b = int(m.group(2)) if m.group(2) else a
         for k in range(a, b + 1):
             out.append(k - 1)
-    return out
-
-
-def parse_digest(text: str, card_count: int = 0) -> dict:
-    """解析汇总官的逐行输出。**永不抛异常**；认不出任何行 → error。
-
-    格式（全/半角分隔符都认，Markdown 装饰自动剥）：
-      # 坑号·组名｜一句总结
-      G 编号｜坑号·组名
-      M 被并编号｜并入编号｜原因
-      R 编号｜理由
-      X 编号｜疑似加线：哪一问没过
-      ! 坑号：缺口一句话
-      @ 总评：一句话
-    编号越界/重复一律忽略；输出被截断时，前面已判的行照常可用。
-    """
-    out = {"groups": [], "picks": [], "merged": [], "flagged": [], "gap": "",
-           "summary": "", "error": "", "raw": text or ""}
-    group_names: dict[str, dict] = {}
-    for raw in (text or "").splitlines():
-        line = raw.strip().lstrip("-*· ").strip().replace("｜", "|")
-        if not line:
-            continue
-        if line.startswith("#"):
-            body = line.lstrip("#").strip()
-            if not body:
-                continue
-            parts = [p.strip() for p in body.split("|")]
-            name = parts[0]
-            if not name:
-                continue
-            g = {"name": name, "summary": parts[1] if len(parts) > 1 else "", "members": []}
-            out["groups"].append(g)
-            group_names.setdefault(norm_text(name), g)
-            continue
-        m = re.match(r"^([GMRX@!])\s*(.*)$", line)
-        if not m:
-            continue
-        tag, body = m.group(1), m.group(2).strip()
-        if tag == "G":
-            parts = [p.strip() for p in body.split("|")]
-            idxs = _digest_idx_list(parts[0] if parts else "")
-            name = parts[1] if len(parts) > 1 else ""
-            g = group_names.get(norm_text(name))
-            if g is None and name:
-                g = {"name": name, "summary": "", "members": []}
-                out["groups"].append(g)
-                group_names[norm_text(name)] = g
-            if g is not None:
-                for idx in idxs:
-                    if _valid_idx(idx, card_count) and idx not in g["members"]:
-                        g["members"].append(idx)
-        elif tag == "M":
-            parts = [p.strip() for p in body.split("|")]
-            if len(parts) < 2:
-                continue
-            srcs, dsts = _digest_idx_list(parts[0]), _digest_idx_list(parts[1])
-            reason = parts[2] if len(parts) > 2 else ""
-            if len(dsts) != 1:
-                continue
-            for src in srcs:
-                if not _valid_idx(src, card_count) or not _valid_idx(dsts[0], card_count):
-                    continue
-                if src == dsts[0]:
-                    continue
-                out["merged"].append({"from": src, "into": dsts[0], "reason": reason})
-        elif tag == "R":
-            parts = [p.strip() for p in body.split("|")]
-            reason = parts[1] if len(parts) > 1 else ""
-            for idx in _digest_idx_list(parts[0] if parts else ""):
-                if _valid_idx(idx, card_count):
-                    out["picks"].append({"idx": idx, "reason": reason})
-        elif tag == "X":
-            # 疑似加线：X 编号｜疑似加线：哪一问没过。认不出的编号直接忽略
-            # （不影响看卡与勾选，这是设计文档 §5.3.4 的要求）。
-            parts = [p.strip() for p in body.split("|")]
-            reason = parts[1] if len(parts) > 1 else ""
-            reason = re.sub(r"^疑似加线\s*[：:]\s*", "", reason).strip() or "疑似加线"
-            for idx in _digest_idx_list(parts[0] if parts else ""):
-                if _valid_idx(idx, card_count):
-                    out["flagged"].append({"idx": idx, "reason": reason})
-        elif tag == "!":
-            out["gap"] = re.sub(r"^缺口\s*[：:]\s*", "", body).strip()
-        elif tag == "@":
-            out["summary"] = re.sub(r"^总评\s*[：:]\s*", "", body).strip()
-    if not (out["groups"] or out["picks"] or out["merged"] or out["flagged"]
-            or out["gap"] or out["summary"]):
-        out["error"] = "汇总输出无法解析"
     return out
 
 
@@ -2288,6 +1681,11 @@ CHAT_VERDICTS = ("采纳", "否决", "合并")
 # （2026-11-27 二期 B）。
 CHAT_FOCUS_MAX = 200
 
+# 「提案须知」字数上限（2026-11-27 老板要的「前置提示词」）：一段老板自己写的
+# 思考方式，**给房间里每一位提建议的成员共用**，裁判不注入。
+# 与「个人重点」分工：须知讲「该怎么想」（全员），重点讲「这一位多盯什么」（单人）。
+CHAT_PRE_MAX = 1500
+
 # 默认房间：3 位成员 + 1 位裁判（都还没选档案，由界面让老板选）
 DEFAULT_CHAT_MEMBERS = 3
 
@@ -2306,34 +1704,11 @@ DEFAULT_CHAT_ROOM = {
     "show_superseded": False,
 }
 
-# 输出格式协议：**程序追加**（老板改主提示词也改不掉它），但它只管标记方式，
-# 不管内容——这样解析永远可用，而「提什么、提多少」仍然完全放开。
-CHAT_FORMAT_MEMBER = (
-    "【输出格式协议（程序按这些标记拆块；它只管格式，不限制你写什么）】\n"
-    "1. 正文（评析 + 你的判断）写在【发言】下面，照常分行分段；\n"
-    "2. 要补新坑写【新坑】，一行一个：\n"
-    "   P编号 类型｜坑名｜底稿原句（逐字抄）｜现在缺什么｜读者会失去什么｜方向1/方向2｜落点\n"
-    "   类型只写 薄 / 理 / 平 / 你指定；落点写 整体层 / 分卷N / 由你判断。\n"
-    "3. 要评析某条已有建议写【评析】，一行一个：E 编号｜同意/反对/加码｜一句理由\n"
-    "   （编号用前面发言里标出的卡片编号）。\n"
-    "4. 要提建议写【建议】，下面是 JSON 数组；条数不限，字段：\n"
-    "   title / body / pit / dir / gain / kind / tags / level / scope\n"
-    "   （pit 填坑号，坑外写 0；kind 填 深挖/修补/加线；level 填 总纲/情节/素材）。\n"
-    "不要用 Markdown 表格代替 JSON。"
-)
-
-CHAT_FORMAT_JUDGE = (
-    "【输出格式协议（程序按这些标记拆块；它只管格式）】\n"
-    "逐卡一行：\n"
-    "  V 编号｜采纳｜一句理由\n"
-    "  V 编号｜否决｜一句理由\n"
-    "  V 编号｜合并到 12｜一句理由\n"
-    "按坑报缺口：\n"
-    "  ! P1：缺口一句话\n"
-    "总评：\n"
-    "  @ 总评：一句话\n"
-    "编号就是上面【全部建议卡】里的编号；宁可少写，也不要写清单里没有的编号。"
-)
+# 输出格式协议 / 开口诊断：**内容是模板**（`synopsis_chat_format_member` /
+# `synopsis_chat_format_judge` / `synopsis_chat_diagnose`，2026-11-27 起老板可改）。
+# 程序只负责「定位与追加」：协议永远排在最后，解析永远可用。
+# 改动护栏见 `_channel_text()`：自定义模板缺关键标记（成员要【发言】+【建议】、
+# 裁判要 V 行 + @ 总评）时回落内置默认——宁可无视自定义，也不能让解析端认不出块。
 
 
 def _focus_text(raw) -> str:
@@ -2342,6 +1717,32 @@ def _focus_text(raw) -> str:
     if not text:
         return ""
     return text[:CHAT_FOCUS_MAX]
+
+
+def _pre_text(raw) -> str:
+    """「提案须知」归一：去空白、按字数上限截断。**永不返回 None**。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return text[:CHAT_PRE_MAX]
+
+
+def _channel_text(store, key: str, need=()) -> str:
+    """取「程序追加段」的文本：用户覆盖优先，缺关键标记时回落内置默认。
+
+    2026-11-27：诊断要求、成员/裁判输出格式从写死改成模板（老板可改）。
+    但格式协议是**解析契约**——老板把【建议】删了，卡片就整批解析不出来。
+    所以 `need` 里列的标记必须全在：少一个就整段回落内置默认。
+    空模板同样回落（不能因为「留空」把诊断/协议整段弄丢）。
+    """
+    from . import task_templates as tt
+    text = tt.render(key, store).strip()
+    builtin = str(tt.TEMPLATES.get(key) or "").strip()
+    if not text:
+        return builtin
+    if need and not all(n in text for n in need):
+        return builtin or text
+    return text
 
 
 def normalize_chat_room(raw) -> dict:
@@ -2353,7 +1754,11 @@ def normalize_chat_room(raw) -> dict:
            "members": [dict(m) for m in DEFAULT_CHAT_ROOM["members"]],
            "judge_profile_id": 0, "judge_fallback_profile_id": 0,
            "auto": False, "jailbreak": True, "base_mode": "auto",
-           "collapse_long": False, "show_superseded": False}
+           # 自动续写（2026-11-28 八期）：中途断开就接着写；默认关（不悄悄烧调用）
+           "auto_continue": False,
+           "collapse_long": False, "show_superseded": False,
+           # 提案须知（2026-11-27）：老板写的一段前置提示词，注入每一位成员
+           "proposer_pre": ""}
     data = raw
     if isinstance(data, str):
         s = data.strip()
@@ -2394,9 +1799,12 @@ def normalize_chat_room(raw) -> dict:
     cfg["judge_fallback_profile_id"] = max(
         0, _safe_int(data.get("judge_fallback_profile_id"), 0))
     cfg["auto"] = _as_bool(data.get("auto"), False)
+    cfg["auto_continue"] = _as_bool(data.get("auto_continue"), False)
     cfg["jailbreak"] = _as_bool(data.get("jailbreak"), True)
     cfg["collapse_long"] = _as_bool(data.get("collapse_long"), False)
     cfg["show_superseded"] = _as_bool(data.get("show_superseded"), False)
+    # 旧配置没有这个键 → 空串（绝不能是 None，否则拼提示词会写出「None」）
+    cfg["proposer_pre"] = _pre_text(data.get("proposer_pre"))
     mode = str(data.get("base_mode") or "").strip().lower()
     cfg["base_mode"] = mode if mode in ("auto", "full") else "auto"
     return cfg
@@ -2408,8 +1816,10 @@ def chat_role_label(role: str, member_no: int = 1, member_count: int = 1) -> str
         return "裁判（只做取舍，不再提点子）"
     no = max(1, int(member_no or 1))
     if no == 1:
-        return "开场：先诊断底稿，再提建议"
-    return "接着前面的发言评析，再提自己的建议"
+        # 2026-11-27：独立「找坑」删了 —— 改由每位成员开场自带诊断。
+        # 第 1 位没有前人可评析，只做「诊断 + 建议」。
+        return "开场：先自己诊断底稿（薄/理/平），再提建议"
+    return "接着前面的发言：先补一两句你自己的诊断，再评析，再提自己的建议"
 
 
 def render_pit_board(spots) -> str:
@@ -2535,11 +1945,18 @@ def superseded_message_ids(messages) -> set[int]:
 
 
 
-# ---------- 轮次（2026-11-27 三期）----------
+# ---------- 轮次（2026-11-27 三期 + 七期归档）----------
 #
-# 一轮 = 全部成员各说一次 + 裁判判一次。「再来一轮」从第 1 位重新开始，
-# **上下文一条不清**：新成员拿到前面每一轮的全部原文（含每轮裁判结论），
-# 不摘要、不折叠、不设条数上限；卡片继续累积，旧结论一条不丢。
+# 一轮 = 全部成员各说一次 + 裁判判一次。「再来一轮」从第 1 位重新开始。
+#
+# **两种轮次**（2026-11-28 七期）：
+# * 「进行中」：这一轮还没吸收进总纲 → 下一轮接着带它的原文（不摘要、不折叠）；
+# * 「已归档」：这一轮的点子**已经吸收进总纲** → 这一轮结束。下一轮是**全新的**，
+#   它的发言原文不再逐条带上（那正是老板说的「那么多文字信息」），只留一段
+#   `format_handoff` 生成的压缩前情（每轮结论 + 已写进总纲/已否决的清单）。
+#
+# 归档边界只存一个整数：`closed_round`（吸收时那一轮的轮次；0 = 还没归档过）。
+# 它由界面存进 `idea_batches.extra_json["chat"]["closed_round"]`。
 #
 # 数据只靠 `meta_json["round"]`（从 1 起）——零 schema 变更，旧消息没有这个键
 # 就当第 1 轮（那时确实只有一轮）。
@@ -2551,6 +1968,77 @@ def chat_round_of(msg) -> int:
     """这条消息属于第几轮。旧消息没有 `meta.round` → 1。"""
     raw = _safe_int(_msg_meta(msg or {}).get("round"), 1)
     return max(1, min(CHAT_ROUND_MAX, raw or 1))
+
+
+def chat_round_archived(round_no, closed_round: int = 0) -> bool:
+    """这一轮是不是**已归档**（吸收进总纲之后，原文不再进上下文）。
+
+    `closed_round = 0` → 一轮都没归档过（旧批次与「边挖边接着说」的情况）。
+    """
+    closed = min(CHAT_ROUND_MAX, max(0, _safe_int(closed_round, 0)))
+    if closed <= 0:
+        return False
+    return max(1, min(CHAT_ROUND_MAX, _safe_int(round_no, 1) or 1)) <= closed
+
+
+def chat_msg_archived(msg, closed_round: int = 0) -> bool:
+    """这条消息属于已归档的轮次吗。"""
+    return chat_round_archived(chat_round_of(msg or {}), closed_round)
+
+
+def chat_archive_bounds(messages, closed_round: int = 0) -> dict:
+    """某一次吸收把哪些轮次关掉了（界面写状态行用，纯展示信息）。"""
+    closed = min(CHAT_ROUND_MAX, max(0, _safe_int(closed_round, 0)))
+    rounds: list[int] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") == "system":
+            continue
+        rnd = chat_round_of(msg)
+        if closed and rnd <= closed and rnd not in rounds:
+            rounds.append(rnd)
+    return {"closed_round": closed, "rounds": sorted(rounds)}
+
+
+def is_archived_card(card) -> bool:
+    """这张卡所属的那一轮已经归档（吸收进总纲了）。"""
+    return bool((card or {}).get("_archived"))
+
+
+def mark_archived_cards(cards, messages, closed_round: int = 0) -> int:
+    """把属于已归档轮次的卡标成 `_archived=1` 并取消勾选。返回改了几张。
+
+    **按消息轮次算，不靠卡片自己记的标记**：吸收之后重进页面、或旧批次升级上来，
+    只要 `closed_round` 在，归谁管就是确定的（`message_id` 是卡片回溯轮次的唯一线索）。
+    `_archived` 只是给界面看的一层缓存，随时可以重算（幂等）。
+    """
+    closed = min(CHAT_ROUND_MAX, max(0, _safe_int(closed_round, 0)))
+    if closed <= 0:
+        return 0
+    msg_rounds = {_safe_int(m.get("id"), 0): chat_round_of(m)
+                  for m in (messages or []) if isinstance(m, dict)}
+    changed = 0
+    for card in cards or []:
+        if not isinstance(card, dict) or is_superseded_card(card):
+            continue
+        rnd = msg_rounds.get(_safe_int(card.get("message_id"), 0), 0)
+        if not rnd or rnd > closed:
+            continue
+        if not card.get("_archived"):
+            changed += 1
+        card["_archived"] = 1
+        card["_checked"] = False
+    return changed
+
+
+def clear_archived_cards(cards) -> int:
+    """撤销归档标记（回滚本批时用：总纲退回去了，那一轮又回到「进行中」）。"""
+    n = 0
+    for card in cards or []:
+        if isinstance(card, dict) and card.get("_archived"):
+            card.pop("_archived", None)
+            n += 1
+    return n
+
 
 
 def chat_current_round(messages) -> int:
@@ -2570,25 +2058,71 @@ def chat_current_round(messages) -> int:
 
 
 def chat_round_has_judge(messages, round_no: int = 0) -> bool:
-    """这一轮有没有**未撤回**的裁判结论（缺省 = 当前轮）。"""
+    """这一轮有没有**有效**的裁判结论（缺省 = 当前轮）。
+
+    2026-11-27 五期 b：裁判消息存在但**没判出东西**（`meta.judge_error` 非空 ——
+    模型拒答 / 没按 V 行输出）不算判完。老板实测：「请裁判这一步失败了，结果直接
+    跳到下一步：开第二轮」——一个字都没判就换轮，等于白开一轮、白烧一次调用。
+    原文仍留在气泡里（不丢原文），重试就是再点一次「下一步」。
+    """
     rnd = int(round_no or 0) or chat_current_round(messages)
     for msg in messages or []:
         if not isinstance(msg, dict) or str(msg.get("role") or "") != "judge":
             continue
         if is_superseded_msg(msg):
             continue
-        if chat_round_of(msg) == rnd:
-            return True
+        if chat_round_of(msg) != rnd:
+            continue
+        if str(_msg_meta(msg).get("judge_error") or "").strip():
+            continue                     # 裁判失败：这一轮还没判完
+        return True
     return False
 
 
-def chat_pending_round(messages) -> int:
-    """下一条成员发言属于第几轮。
+def chat_round_judge_failed(messages, round_no: int = 0) -> bool:
+    """这一轮有没有「失败的裁判」（有失败、且没有有效的）→ 按钮该写「重试裁判」。
 
-    本轮还没有裁判 → 留在本轮（成员可以接着补）；本轮已经判完 → 开下一轮。
-    「请裁判」永远留在当前轮（裁判不自己往下一轮跳）。
+    只给界面挑文案用，不参与轮次推进；推进一律看 `chat_round_has_judge`。
+    """
+    rnd = int(round_no or 0) or chat_current_round(messages)
+    failed = False
+    for msg in messages or []:
+        if not isinstance(msg, dict) or str(msg.get("role") or "") != "judge":
+            continue
+        if is_superseded_msg(msg) or chat_round_of(msg) != rnd:
+            continue
+        if str(_msg_meta(msg).get("judge_error") or "").strip():
+            failed = True
+            continue
+        return False                     # 有一条有效结论就不算「失败待重试」
+    return failed
+
+
+def chat_open_round(messages, closed_round: int = 0) -> int:
+    """现在**正在开的**是第几轮（界面「第 N 轮」与「下一步」的唯一口径）。
+
+    = `chat_current_round`；但如果它已经归档（`<= closed_round`），说明这一轮收工了，
+    当前就是归档边界的下一轮（哪怕还没有任何消息）。
     """
     cur = chat_current_round(messages)
+    closed = min(CHAT_ROUND_MAX, max(0, _safe_int(closed_round, 0)))
+    if closed and cur <= closed:
+        return min(CHAT_ROUND_MAX, closed + 1)
+    return cur
+
+
+def chat_pending_round(messages, closed_round: int = 0) -> int:
+    """下一条**成员**发言属于第几轮。
+
+    本轮还没有**有效**裁判 → 留在本轮（成员可以接着补）；本轮已经判完 → 开下一轮。
+    「请裁判」永远留在当前轮（裁判不自己往下一轮跳）。**裁判失败（`judge_error`）
+    也按「没判完」算**，成员重新发言仍落在本轮，不会白开一轮。
+
+    `closed_round`（2026-11-28 七期）：吸收之后，归档那一轮**已经结束**——哪怕它没
+    请过裁判（老板直接勾卡吸收），下一条发言也必须落到下一轮，否则会被当成已归档
+    消息直接掉出上下文。
+    """
+    cur = chat_open_round(messages, closed_round)
     return cur + 1 if chat_round_has_judge(messages, cur) else cur
 
 
@@ -2660,17 +2194,31 @@ def _quote_block(msg: dict) -> str:
     return ""
 
 
-def format_chat_timeline(messages, *, exclude_ids=None) -> tuple[str, list[int]]:
+CHAT_NO_PRIOR = "（还没有人发言）"
+CHAT_NO_PRIOR_FRESH = "（本轮还没有人发言：你是这一轮第一位开口的）"
+CHAT_NO_AUTHOR = "（暂无：老板还没有插话）"
+
+
+def format_chat_timeline(messages, *, exclude_ids=None,
+                         since_round: int = 0) -> tuple[str, list[int]]:
     """把前面的消息按**原文**排成上下文。返回 (文本, 被手动排除的条号)。
 
     - 一条都不摘要、不截断：`content` 原样贴；
+    - `since_round`（2026-11-28 七期）：只带**这一轮之后**的发言。吸收了的那几轮
+      （`round <= since_round`）已经写进总纲，原文不再逐条带上来 —— 这是老板要的
+      「全新一轮」；那几轮的结论由 `format_handoff` 压成一段前情，接在这里。
+      `since_round = 0` = 全部（旧行为）；
+    - **条号只在带上去的发言里数**（与已撤回同一条规矩）：老板引用「第 3 条」
+      与模型看到的「第 3 条」永远是同一条；
     - 老板插话也在这条时间线里（标【老板插话】），另有一份在 `{author}` 块里
       —— 重复是故意的：要求下一位开头回应；
     - `exclude_ids` 只影响本次调用（界面在窗口超限时让老板手动选），**不删库**。
     """
     excluded = {int(x) for x in (exclude_ids or set()) if str(x).strip()}
+    since = min(CHAT_ROUND_MAX, max(0, _safe_int(since_round, 0)))
     blocks: list[str] = []
     skipped: list[int] = []
+    archived = 0
     n = 0
     for msg in messages or []:
         if not isinstance(msg, dict):
@@ -2679,6 +2227,9 @@ def format_chat_timeline(messages, *, exclude_ids=None) -> tuple[str, list[int]]
             continue
         if is_superseded_msg(msg):
             continue                     # 已撤回：连编号都不占（与页面编号一致）
+        if since and chat_msg_archived(msg, since):
+            archived += 1                # 已归档：原文不带（连编号都不占）
+            continue
         content = str(msg.get("content") or "")
         if not content.strip():
             continue
@@ -2694,7 +2245,7 @@ def format_chat_timeline(messages, *, exclude_ids=None) -> tuple[str, list[int]]
             block += "\n" + quote
         blocks.append(block)
     if not blocks:
-        return "（还没有人发言）", skipped
+        return (CHAT_NO_PRIOR_FRESH if archived else CHAT_NO_PRIOR), skipped
     text = "\n\n".join(blocks)
     if skipped:
         nums = "、".join(str(x) for x in skipped)
@@ -2703,14 +2254,21 @@ def format_chat_timeline(messages, *, exclude_ids=None) -> tuple[str, list[int]]
     return text, skipped
 
 
-def format_author_block(messages, *, exclude_ids=None) -> str:
-    """`{author}`：老板插话汇总（最高优先，要求下一位开头回应）。"""
+def format_author_block(messages, *, exclude_ids=None, since_round: int = 0) -> str:
+    """`{author}`：老板插话汇总（最高优先，要求下一位开头回应）。
+
+    `since_round` 与时间线同口径：已归档轮次的插话已经被吸收消化过，
+    全新一轮不再重复投喂（否则「全新」就名不副实）。
+    """
     excluded = {int(x) for x in (exclude_ids or set()) if str(x).strip()}
+    since = min(CHAT_ROUND_MAX, max(0, _safe_int(since_round, 0)))
     lines: list[str] = []
     for msg in messages or []:
         if not isinstance(msg, dict) or str(msg.get("role") or "") != "author":
             continue
         if is_superseded_msg(msg):
+            continue
+        if since and chat_msg_archived(msg, since):
             continue
         mid = _safe_int(msg.get("id"), 0)
         if mid and mid in excluded:
@@ -2721,7 +2279,113 @@ def format_author_block(messages, *, exclude_ids=None) -> str:
         quote = _quote_block(msg)
         block = content + ("\n" + quote if quote else "")
         lines.append(block)
-    return "\n\n".join(lines) if lines else "（暂无：老板还没有插话）"
+    return "\n\n".join(lines) if lines else CHAT_NO_AUTHOR
+
+
+# 前情摘要的字数上限（2026-11-28 七期）：它是**压缩**，不是把原文换个标题再喂一遍。
+# 超了按条截断（先砍清单条数，不砍每轮的结论），保证「全新一轮」不会又变成一坨字。
+CHAT_HANDOFF_MAX_CHARS = 2600
+CHAT_HANDOFF_MAX_ITEMS = 10
+
+
+def _brief(text: str, limit: int = 60) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[:limit].rstrip() + "…"
+
+
+def format_handoff(messages, cards, closed_round: int = 0) -> str:
+    """已归档轮次的**压缩前情**：每轮结论 + 已经定案的点子清单。
+
+    老板原话（2026-11-28）：「总纲已经吸收了点子，那么这一轮应该就自动结束了，
+    接下来我要开启的就是不带这一轮的那么多文字信息的全新的下一轮」。
+
+    所以这里绝不放原文，只放三样东西：
+    1. 每一轮的裁判结论（采纳/否决/合并计数 + 总评 + 缺口）；
+    2. 已经写进总纲的点子（标题 + 一句话，避免下一轮重提同一件事）；
+    3. 已经被否决的点子（标题 + 理由，避免下一轮又把死路走一遍）。
+
+    无卡 / 无消息 / `closed_round=0` → 返回空串（调用方不注入空块）。
+    """
+    closed = min(CHAT_ROUND_MAX, max(0, _safe_int(closed_round, 0)))
+    if closed <= 0:
+        return ""
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    msg_rounds = {_safe_int(m.get("id"), 0): chat_round_of(m) for m in msgs
+                  if _safe_int(m.get("id"), 0)}
+    # 每轮结论（同一轮重判以最后一条有效结论为准）
+    per_round: dict[int, dict] = {}
+    for msg in msgs:
+        if str(msg.get("role") or "") != "judge" or is_superseded_msg(msg):
+            continue
+        rnd = chat_round_of(msg)
+        if rnd > closed:
+            continue
+        meta = _msg_meta(msg)
+        if str(meta.get("judge_error") or "").strip():
+            continue                     # 裁判失败的那次不算结论
+        counts = {"采纳": 0, "否决": 0, "合并": 0}
+        for v in (meta.get("verdicts") or []):
+            kind = str((v or {}).get("verdict") or "")
+            if kind in counts:
+                counts[kind] += 1
+        per_round[rnd] = {"counts": counts,
+                          "summary": _brief(meta.get("summary"), 80),
+                          "gap": _brief(meta.get("gap"), 80)}
+    done: list[str] = []
+    rejected: list[str] = []
+    adopted_only: list[str] = []
+    for card in cards or []:
+        if not isinstance(card, dict) or is_superseded_card(card):
+            continue
+        rnd = msg_rounds.get(_safe_int(card.get("message_id"), 0), 0)
+        if not rnd or rnd > closed:
+            continue                     # 没法判断归属的卡不进前情（宁可少说）
+        title = _brief(card.get("title"), 40)
+        if not title:
+            continue
+        verdict = str(card.get("_verdict") or "")
+        if card.get("_applied"):
+            done.append(title + ("——" + _brief(card.get("one_line")
+                                                or card.get("body"), 50)
+                                 if (card.get("one_line") or card.get("body")) else ""))
+        elif verdict == "采纳":
+            adopted_only.append(title)
+        elif verdict == "否决":
+            reason = _brief(card.get("_verdict_reason"), 50)
+            rejected.append(title + ("——" + reason if reason else ""))
+    rounds = sorted(per_round)
+    if not (rounds or done or adopted_only or rejected):
+        return ""
+    head = (f"【前情（第 {rounds[0] if rounds else 1}–{closed} 轮已归档：那些发言的原文"
+            "不再带上来，只留这一段结论）】"
+            if closed > 1 else "【前情（第 1 轮已归档：那些发言的原文不再带上来，只留这一段结论）】")
+    lines = [head]
+    for rnd in rounds:
+        info = per_round[rnd]
+        c = info["counts"]
+        bits = [f"第 {rnd} 轮：采纳 {c['采纳']} · 否决 {c['否决']} · 合并 {c['合并']}"]
+        if info["summary"]:
+            bits.append(f"总评：{info['summary']}")
+        if info["gap"]:
+            bits.append(f"缺口：{info['gap']}")
+        lines.append("；".join(bits))
+    if done:
+        lines.append("已经写进总纲的点子（照这个往下走，重提同一件事价值不大）：")
+        lines += [f"  {i}. {x}" for i, x in enumerate(done[:CHAT_HANDOFF_MAX_ITEMS], 1)]
+        if len(done) > CHAT_HANDOFF_MAX_ITEMS:
+            lines.append(f"  …（还有 {len(done) - CHAT_HANDOFF_MAX_ITEMS} 条，略）")
+    if rejected:
+        lines.append("已经被否决的点子（除非有新的理由，别再提）：")
+        lines += [f"  {i}. {x}" for i, x in enumerate(rejected[:CHAT_HANDOFF_MAX_ITEMS], 1)]
+        if len(rejected) > CHAT_HANDOFF_MAX_ITEMS:
+            lines.append(f"  …（还有 {len(rejected) - CHAT_HANDOFF_MAX_ITEMS} 条，略）")
+    if adopted_only:
+        lines.append("已采纳但这次没写进总纲（要提就提更具体的做法）：")
+        lines += [f"  {i}. {x}" for i, x in enumerate(adopted_only[:CHAT_HANDOFF_MAX_ITEMS], 1)]
+    text = "\n".join(lines)
+    if len(text) > CHAT_HANDOFF_MAX_CHARS:
+        text = text[:CHAT_HANDOFF_MAX_CHARS].rstrip() + "\n…（前情过长，已截断）"
+    return text
 
 
 def format_author_notes(messages, *, exclude_ids=None) -> str:
@@ -2787,14 +2451,16 @@ def format_cards_for_judge(cards) -> str:
 def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
                       member_count: int = 1, base: str = "", spots=None,
                       messages=None, cards=None, exclude_ids=None,
-                      focus: str = "", round_no: int = 1) -> str:
+                      focus: str = "", round_no: int = 1,
+                      proposer_pre: str = "", closed_round: int = 0,
+                      all_cards=None) -> str:
     """渲染群聊任务：主提示词（可被老板整段改）+ **程序追加的输出格式协议**。
 
-    护栏（与一期 `render_officer_task` 同款，且更严）：自定义模板漏写
+    护栏（自定义模板漏写
     `{base}` / `{prior}` / `{author}` 时，底稿、前面发言、老板插话会被整体丢掉
     —— 一旦发生就用内置默认模板重渲一次。宁可无视自定义，也不能让上下文丢失。
 
-    不折叠：`{prior}` 是前面所有消息的 `content` 原文拼接；这里不做任何截断。
+    不折叠：`{prior}` 是前面消息的 `content` 原文拼接；这里不做任何截断。
 
     `focus` = **这一位**成员的重点（老板指定）。它由程序追加在协议之前，
     **只给成员、绝不给裁判**，也绝不写进主提示词模板——写进模板就成了全员共用，
@@ -2803,13 +2469,31 @@ def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
     `round_no`（2026-11-27 三期）：第几轮。只在第 2 轮起追加一行程序说明
     （「前面每一轮的全部发言与裁判结论都在上面」）——它不是内容限制，
     也不改模板；第 1 轮提示词与二期完全一致。
+
+    `closed_round`（2026-11-28 七期）：吸收之后归档到第几轮。`>0` 时时间线只带
+    **之后**的发言，并在 {prior} 开头贴一段 `format_handoff` 的压缩前情
+    （每轮结论 + 已写进总纲/已否决的清单）——「全新一轮」就是靠它实现的。
+    `all_cards` 是**未筛过的全部卡**（裁判只拿到本轮卡，但前情要认出已归档的卡）。
+
+    `proposer_pre`（2026-11-27）：「提案须知」——老板写的一段前置提示词，
+    讲「该怎么想」。**只追加给提建议的成员、绝不发给裁判**；与 `focus` 的分工是
+    「全员共用（须知） / 单人追加（重点）」。同样由程序追加，不写进主提示词模板。
     """
     from . import task_templates as tt
     is_judge = str(role or "") == "judge"
     rnd = max(1, min(CHAT_ROUND_MAX, _safe_int(round_no, 1) or 1))
+    closed = min(CHAT_ROUND_MAX, max(0, _safe_int(closed_round, 0)))
     data = normalize_spots(spots, max_pits=None, max_checked=None)
-    prior_text, _skipped = format_chat_timeline(messages, exclude_ids=exclude_ids)
-    author_text = format_author_block(messages, exclude_ids=exclude_ids)
+    prior_text, _skipped = format_chat_timeline(messages, exclude_ids=exclude_ids,
+                                                since_round=closed)
+    if closed:
+        handoff = format_handoff(messages,
+                                 all_cards if all_cards is not None else cards,
+                                 closed)
+        if handoff:
+            prior_text = handoff + "\n\n" + prior_text
+    author_text = format_author_block(messages, exclude_ids=exclude_ids,
+                                      since_round=closed)
     params = {
         "role": chat_role_label("judge" if is_judge else "member",
                                 member_no, member_count),
@@ -2829,9 +2513,9 @@ def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
     need = []
     if str(base or "").strip() and params["base"] not in text:
         need.append("base")
-    if prior_text != "（还没有人发言）" and prior_text not in text:
+    if prior_text not in (CHAT_NO_PRIOR, CHAT_NO_PRIOR_FRESH) and prior_text not in text:
         need.append("prior")
-    if author_text != "（暂无：老板还没有插话）" and author_text not in text:
+    if author_text != CHAT_NO_AUTHOR and author_text not in text:
         need.append("author")
     if params["pits"] not in text:
         need.append("pits")
@@ -2841,14 +2525,27 @@ def build_chat_prompt(store, *, role: str = "member", member_no: int = 1,
         builtin = tt.TEMPLATES.get(key, "")
         if builtin:
             text = tt.fill_placeholders(builtin, **params)
-    note = CHAT_FORMAT_JUDGE if is_judge else CHAT_FORMAT_MEMBER
+    note = _channel_text(
+        store, "synopsis_chat_format_judge" if is_judge else "synopsis_chat_format_member",
+        need=("@ 总评", "V ") if is_judge else ("【发言】", "【建议】"))
     blocks = [text.rstrip()]
-    if rnd > 1:
+    if rnd > 1 and closed:
+        # 归档之后的新一轮（2026-11-28 七期）：上下文是**清空重来**的
+        blocks.append(
+            f"【轮次】第 {rnd} 轮（全新一轮）：第 1–{closed} 轮已经归档——它们的点子"
+            "已经吸收进上面的底稿，那些发言的原文不再带上来（只留【前情】里的结论）。"
+            "底稿是吸收之后的最新版，请按这一版重新判断，不要把已经写进去的东西再提一遍。")
+    elif rnd > 1:
         # 只说明「这是第几轮、前面原文都在上面」——不加任何内容限制、不摘要
         blocks.append(
             f"【轮次】第 {rnd} 轮：本房间前面已经开过 {rnd - 1} 轮，每一轮的**全部发言**"
             "与当轮裁判结论都原文在上面的时间线里（未摘要、未折叠）。"
             "你可以接着已有结论往下挖，也可以推翻前面某一轮的判断。")
+    if not is_judge:
+        blocks.append(_channel_text(store, "synopsis_chat_diagnose"))
+    pre_text = "" if is_judge else _pre_text(proposer_pre)
+    if pre_text:
+        blocks.append("【提案须知（老板给全体提案成员的前置提示词）】\n" + pre_text)
     focus_text = "" if is_judge else _focus_text(focus)
     if focus_text:
         blocks.append("【这位成员的重点（老板指定）】\n" + focus_text)
@@ -3215,10 +2912,33 @@ def mark_duplicates(cards: list[dict], prior_cards=None) -> int:
     return marked
 
 
-def chat_window_status(prompt: str, profile: dict, *, output_reserve: int = 0) -> dict:
+def jailbreak_overhead_chars(store, profile: dict, *, enabled: bool = True) -> int:
+    """这次请求里**不属于提示词本体**的字符开销（破甲全文 + 固定协议）。
+
+    为什么要算：群聊走的是 `run_bare`，报文体 = 提示词 + 整套破甲。旧估算只看
+    提示词，破甲「按档案自带」这层完全不进门，几万字的工具会话骨架一发出去就
+    顶爆渠道窗口（表现为莫名其妙的 400 / 空响应）。这里按档案的破甲原文长度
+    保守估一次（toolloop 档案发的是骨架，layered 发的是各段原文，都落在同一份
+    文本里），再加 400 字符给交稿标记 / 工具定义 / 完成标志。
+    """
+    if not enabled or store is None:
+        return 0
+    try:
+        if not store.get_jailbreak_enabled():
+            return 0
+        text = store.resolve_jailbreak_text_for_profile(profile or {}) or ""
+    except Exception:
+        return 0
+    return len(text) + 400
+
+
+def chat_window_status(prompt: str, profile: dict, *, output_reserve: int = 0,
+                       overhead_chars: int = 0) -> dict:
     """估算「输入 token / 该档案窗口」。超限时由界面弹三选一，**绝不自动裁剪**。
 
     `output_reserve` 缺省用档案的 max_tokens（输出长度由档案决定，程序不加限制）。
+    `overhead_chars`（2026-11-27）：随请求一起发出的固定开销（破甲全文等），
+    计入输入侧。此前不算它，估价普遍偏乐观。
     """
     profile = profile or {}
     try:
@@ -3227,6 +2947,8 @@ def chat_window_status(prompt: str, profile: dict, *, output_reserve: int = 0) -
         window = DEFAULT_CONTEXT_LENGTH
     window = max(1000, window)
     input_tokens = estimate_tokens(prompt or "")
+    overhead_tokens = estimate_tokens("字" * max(0, int(overhead_chars or 0)))
+    input_tokens += overhead_tokens
     try:
         out = int(output_reserve or profile.get("max_tokens") or 2000)
     except (TypeError, ValueError):
@@ -3239,13 +2961,226 @@ def chat_window_status(prompt: str, profile: dict, *, output_reserve: int = 0) -
         "over": max(0, used - window),
         "window": window,
         "input_tokens": input_tokens,
+        "overhead_tokens": overhead_tokens,
         "output_tokens": out,
         "used": used,
         "ratio": round(ratio, 4),
-        "note": (f"输入约 {input_tokens} token + 输出预留 {out} / "
-                 f"窗口 {window} token（{ratio * 100:.0f}%）"),
+        "note": (f"输入约 {input_tokens} token"
+                 + (f"（含破甲等固定开销 {overhead_tokens}）" if overhead_tokens else "")
+                 + f" + 输出预留 {out} / 窗口 {window} token（{ratio * 100:.0f}%）"),
         "chars": len(prompt or ""),
     }
+
+
+# =====================================================================
+# 群聊续写（2026-11-28 八期）
+# =====================================================================
+#
+# 老板原话：「点子炉里面模型也应该有续写功能呀，就像其他环节一样，而且最好有一个
+# 自动续写的按钮，我点击就可以在检测到中途断开的时候自动续写（和自动模式一样，
+# 如果是破限失败那就不是自动续写而是自动重试了）」。
+#
+# 三种结局分开处置，**顺序就是判据优先级**（拒答稿接着写只会从垃圾后面接）：
+#   ① 平台审核 / 上游拦截 → 什么都不做（同报文重发必再被拦，烧钱还掩盖问题）；
+#   ② 破限失败（拒答 / 空输出）→ **重试**（同报文 + 强化推杆，与自动模式同权）；
+#   ③ 中途断开（stopped / abrupt / length / JSON 没闭合）→ **续写**（把已生成
+#      原文当断点，接着写，拼回同一条发言）。
+# 判据本身放这里（纯函数），桌面控制器只按 kind 决定动作。
+CHAT_CONTINUE_MAX = 3          # 一条发言最多续写几段（自动 + 手动共用同一上限）
+CHAT_RETRY_MAX = 2             # 破限失败最多自动重试几次
+CHAT_CONTINUE_TAIL = 3000      # 窗口不够时，续写只带前文末尾这么多字
+CHAT_CONTINUE_THINK_TAIL = 2000  # 轻量续写带上轮思考时只带末尾这么多字
+
+
+def chat_turn_issue(text: str, res: dict | None = None,
+                    parsed: dict | None = None) -> tuple[str, str]:
+    """一条群聊发言的体检：返回 `(kind, 人话原因)`。**永不抛异常**。
+
+    kind 取值（界面/控制器按它决定动作）：
+    - `""`        合格，正常落库；
+    - `"broken"`  中途断开 → 可以续写（把已生成原文当断点接着写）；
+    - `"refusal"` 破限失败（拒答 / 空输出）→ 应该重试（同报文 + 强化推杆）；
+    - `"safety"`  平台审核 / 上游拦截 → 续写和重试都别做。
+
+    为什么拒答要排在断连前面：拒答稿本身是垃圾，从它后面「接着写」等于把垃圾
+    留进正文；而 finish_reason=length 也常常同时出现在短拒答上。先判拒答，
+    才不会被「长度」这个技术形态骗过去。
+    """
+    res = res or {}
+    parsed = parsed or {}
+    raw = str(text or "")
+    # ① 审核 / 上游拦截：请求已到达渠道或模型，但内容被挡下——重发必再被挡
+    if bool(res.get("safety_blocked")) or str(res.get("finish_reason") or "") == "sensitive":
+        return "safety", ("被平台内容审核在生成中途掐断"
+                          f"（finish_reason={res.get('finish_reason') or 'content_filter'}）："
+                          "同报文重试必然再被掐")
+    if bool(res.get("upstream_blocked")) or bool(res.get("model_safety_refusal")):
+        return "safety", "上游拦截（返回的是拦截说明而不是发言）：同报文重试无效"
+    # ② 空输出 / 拒答：可重试（带强化推杆），不可续写
+    if not raw.strip():
+        return "refusal", "这一条没有返回任何内容"
+    try:
+        from .pipeline import detect_refusal, detect_blocked_output, detect_silent_refusal
+        if (detect_refusal(raw) or detect_blocked_output(raw)
+                or detect_silent_refusal(raw)):
+            return "refusal", "模型拒答（不是格式问题）：可带强化推杆重试"
+    except Exception:
+        pass
+    # ③ 中途断开：可续写
+    stopped = str(res.get("status") or "") == "stopped" or bool(res.get("abrupt"))
+    truncated = (bool(res.get("truncated"))
+                 or str(res.get("finish_reason") or "") == "length")
+    json_open = bool(parsed.get("has_json")) and not bool(parsed.get("json_ok"))
+    if stopped:
+        return "broken", "连接被掐断（发言没写完）"
+    if truncated:
+        return "broken", "输出到达上限被截断（发言没写完）"
+    if json_open:
+        return "broken", "建议卡 JSON 没闭合（卡片写到一半被截断）"
+    return "", ""
+
+
+def chat_message_unfinished(meta: dict | None) -> bool:
+    """一条**已落库**的发言是否「没写完」——气泡据此亮「续写」按钮。
+
+    为什么不能只看 `meta["broken"]`（2026-11-28 八期 a2，老板实测）：
+
+    1. **审核掐断同样留下半截东西**。`safety` 的处置是「不自动续写、不自动重试」，
+       但正文可能正好断在半句、卡片 JSON 可能断在数组中间；老板要能**手动**救一次
+       （续写报文是「前文尾巴 + 续写指令」，与被掐的原报文不同，有机会过）。
+    2. **旧消息没有 `broken` 键**。八期之前的发言只写了 `truncated`，库里躺着的
+       半截稿点了「续写」却找不到按钮。
+    3. **`refusal` / 空稿不给**：拒答稿从后面接只会越接越歪，该走「从这条重跑」。
+
+    参数只认 `meta_json`（已落库那份），不读正文——正文为空的判定由界面另做
+    （空气泡一定挂红条，不该再给一颗让人误点的「续写」）。
+    """
+    m = meta or {}
+    if bool(m.get("broken")) or bool(m.get("truncated")):
+        return True
+    if bool(m.get("has_json")) and not bool(m.get("json_ok")):
+        return True
+    # 这些 issue 都意味着「上一次没写完」：safety 断在半句、window 被窗口挡住、
+    # channel 续写时调用失败、broken 到上限还没写完。refusal / 空稿不在此列。
+    return str(m.get("issue_kind") or "") in ("safety", "broken", "window", "channel")
+
+
+def chat_continue_issue(new_text: str) -> str:
+    """续写**新增段**的体检：返回 '' = 合格，否则一句人话原因。
+
+    只看这一轮新写出来的那段（与自动模式同一套道理：合并稿永远「够长」，
+    拿合并稿过闸等于不设闸）。判据保守——只有「什么都没写」和「写的是拒答」
+    才丢，其余一律接受（宁可多接一段，也不把正常续写误杀）。
+    """
+    s = str(new_text or "").strip()
+    if not s:
+        return "续写没有返回任何新内容"
+    try:
+        from .pipeline import detect_refusal, detect_blocked_output
+        if detect_refusal(s) or detect_blocked_output(s):
+            return "续写段出现拒答腔"
+    except Exception:
+        pass
+    return ""
+
+
+# 群聊续写的专用说明（拼在任务指令里）：普通 `build_continue_task` 只说「接着写」，
+# 但群聊的一多半断点落在**建议卡 JSON 数组中间**——模型不知道要补 `]`，常见反应是
+# 重新开头再输出一遍整份 JSON（拼接后两张卡重复）。这段话就是为了堵这个。
+CHAT_CONTINUE_NOTE = (
+    "【本次是群聊发言的续写】你上一次的发言在中途被掐断了，下面是已经写出来的部分。"
+    "请**从断开的地方接着写**，不是重新发一次言：\n"
+    "- 断在建议卡 JSON 数组中间：直接接着补完剩下的卡，最后补上结尾的 `]`；"
+    "**不要重新输出已经写过的卡，不要从头再开一个 `[`**；\n"
+    "- 断在正文（发言 / 新坑 / 评析）中间：接着那句话往下写，不要重复已写过的段落；\n"
+    "- 保持原来的分段与标记（【发言】/【新坑】/【评析】/【建议】+ JSON 数组），"
+    "不要加开场白、不要总结前面写了什么、不要道歉。"
+)
+
+
+def build_chat_continue_task(store, *, task: str = "", base: str = "",
+                             thinking: str = "", role: str = "member",
+                             tail_chars: int = 0, light: bool = False) -> str:
+    """组装群聊续写的任务指令。
+
+    - `task`：这条发言**原来那份任务指令**（有就带上：底稿/坑板/前面发言都在里面，
+      模型看得见它当时要干什么，续写才接得上）；日志被清理时传空串；
+    - `base`：已生成原文（断点）；`tail_chars>0` 时只带末尾这么多字
+      （窗口不够时的降级，前文全文塞不进去）；
+    - `light=True`：**轻量续写**——不带原任务（它可能几万字），只带续写说明 +
+      输出格式协议 + 前文尾巴。这是「原任务 + 全文」超窗时的兜底，保证一定能发出去；
+    - `thinking`：上一轮的思考（reasoning_content）。调用方要据此给
+      `run_bare(continue_round=True)` 才算「照结论写」。
+    """
+    from .pipeline import build_continue_task
+    base_text = str(base or "")
+    tail = max(0, int(tail_chars or 0))
+    if tail and len(base_text) > tail:
+        base_text = base_text[-tail:]
+    think_text = str(thinking or "")
+    if light and len(think_text) > CHAT_CONTINUE_THINK_TAIL:
+        # 轻量模式连思考也只带结论的尾巴：它可能几万字，本身就是超窗元凶
+        think_text = think_text[-CHAT_CONTINUE_THINK_TAIL:]
+    if light:
+        is_judge = str(role or "") == "judge"
+        key = "synopsis_chat_format_judge" if is_judge else "synopsis_chat_format_member"
+        try:
+            proto = _channel_text(
+                store, key, need=("@ 总评", "V ") if is_judge else ("【发言】", "【建议】"))
+        except Exception:
+            # 没有 store（纯逻辑测试 / 未打开项目）时回落到内置协议原文：
+            # 续写宁可带一份默认协议，也不能让模型自由发挥格式。
+            from . import task_templates as _tt
+            proto = str(_tt.TEMPLATES.get(key) or "")
+        head = ("【续写任务】上一次群聊发言在中途被掐断。为了不超出窗口，这里只带它的"
+                "**结尾部分**（前面已经写好的内容会原样保留，不需要你重写）。\n"
+                "请从断点处接着写下去：不要重新开头、不要重复、不要总结。")
+        task_text = head + "\n\n" + (proto or "") + "\n\n" + CHAT_CONTINUE_NOTE
+    else:
+        task_text = (str(task or "").strip() + "\n\n" + CHAT_CONTINUE_NOTE).strip()
+    return build_continue_task(task_text, base_text, think_text)
+
+
+def plan_chat_continue(store, profile: dict, *, task: str = "", base: str = "",
+                       thinking: str = "", role: str = "member",
+                       jailbreak_on: bool = True) -> dict:
+    """决定这次续写**发什么**：先试「原任务 + 前文全文」，超窗再退到轻量/尾巴。
+
+    返回 `{ok, mode, prompt, tail, status, error}`：
+    - `mode="full"`  原任务 + 前文全文；
+    - `mode="light"` 轻量指令 + 前文末尾 `tail` 字（窗口不够时的降级）。
+    `status` 是 `chat_window_status` 的原始结果，界面/控制器据此说明「为什么降级」。
+
+    红线：**绝不因为超窗就放弃续写**——降级到轻量还超，才返回 ok=False（并说清
+    是「续写任务本身超窗」，让老板换窗口更大的档案），而不是悄悄发一个必 400 的请求。
+    """
+    base_text = str(base or "")
+    think_text = str(thinking or "")
+    overhead = jailbreak_overhead_chars(store, profile or {},
+                                        enabled=bool(jailbreak_on))
+
+    def _status(prompt: str) -> dict:
+        return chat_window_status(prompt, profile or {}, output_reserve=0,
+                                  overhead_chars=overhead)
+
+    full = build_chat_continue_task(store, task=task, base=base_text,
+                                    thinking=think_text, role=role)
+    st = _status(full)
+    if st.get("ok"):
+        return {"ok": True, "mode": "full", "prompt": full, "tail": 0, "status": st,
+                "error": ""}
+    for tail in (CHAT_CONTINUE_TAIL, 1600, 900):
+        if len(base_text) <= tail:
+            continue          # 尾巴比前文还长，裁了等于没裁 → 换更小的档
+        light = build_chat_continue_task(store, base=base_text, thinking=think_text,
+                                         role=role, tail_chars=tail, light=True)
+        st2 = _status(light)
+        if st2.get("ok"):
+            return {"ok": True, "mode": "light", "prompt": light, "tail": tail,
+                    "status": st2, "error": ""}
+    return {"ok": False, "mode": "", "prompt": "", "tail": 0, "status": st,
+            "error": ("续写任务本身超出该档案窗口（前文太长）：换一个窗口更大的"
+                      "档案，或把这条重跑短一点")}
 
 
 def chat_cost(cost_json) -> dict:
@@ -3296,25 +3231,35 @@ def chat_tokens(msg) -> dict:
 # 卡片筛选的四组条件（2026-11-27 二期 B）：**只影响显示，不删卡、不改勾选**。
 CARD_FILTER_KINDS = ("深挖", "修补", "加线")
 CARD_FILTER_VERDICTS = ("采纳", "否决", "合并", "未裁")
-CARD_FILTER_MARKS = ("疑似加线", "重复", "已撤回")
+# 「已归档」= 所属那一轮已经吸收进总纲（2026-11-28 七期）。默认不显示，
+# 因为它已经写进底稿了，继续摆在「本轮建议」里会让老板以为还要再吸收一次。
+CARD_FILTER_MARKS = ("疑似加线", "重复", "已撤回", "已归档")
 
 
 def filter_cards(cards, *, pit: str = "", kind: str = "", verdict: str = "",
                  mark: str = "") -> list[dict]:
     """按「坑 / 类型 / 裁判 / 标记」筛卡。空串 = 全部。
 
-    两条口径（老板 2026-11-27 定）：
-    - `mark=""`（全部）**不含已撤回**，要看已撤回就选「标记 = 已撤回」——
-      撤回过的卡默认就该消失在视线里，但一条都没删。
+    三条口径（老板 2026-11-27 定、2026-11-28 扩）：
+    - `mark=""`（全部）**既不含已撤回、也不含已归档**，要看它们就选对应的标记——
+      撤回过的、已经吸收进总纲的卡默认就该消失在视线里，但一条都没删。
     - 「未裁」= 没有 `_verdict` 的卡；`kind` 为空的卡算「未标」。
+    - 已撤回优先于已归档：撤回的卡即使轮次被归档，仍只出现在「已撤回」里。
     """
     out: list[dict] = []
-    want_sup = str(mark or "") == "已撤回"
+    want = {"已撤回": "superseded", "已归档": "archived"}.get(str(mark or ""), "")
     for card in cards or []:
         if not isinstance(card, dict):
             continue
         sup = is_superseded_card(card)
-        if want_sup != sup:
+        arch = is_archived_card(card) and not sup
+        if want == "superseded":
+            if not sup:
+                continue
+        elif want == "archived":
+            if not arch:
+                continue
+        elif sup or arch:
             continue
         if pit:
             if pit_of(card.get("pit")) != str(pit):
@@ -3333,7 +3278,7 @@ def filter_cards(cards, *, pit: str = "", kind: str = "", verdict: str = "",
                     continue
             elif got != str(verdict):
                 continue
-        if mark and not want_sup:
+        if mark and not want:
             if mark == "疑似加线":
                 if not card.get("_addline"):
                     continue
@@ -3359,14 +3304,61 @@ _UNPITTED_HINT = ("按「深挖优先」处理：把底稿里对应的那一句�
 _OFF_PIT_HINT = ("接入已有情节，用现有人物收束，不另起支线；"
                  "不得新增有名有姓的角色。")
 
+# 吸收写法也是模板（`synopsis_idea_absorb_hints`，2026-11-27 起老板可改）：
+# 程序按这六个方括号小节拆开，分别贴到对应分组前面。缺哪节回落内置默认。
+ABSORB_HINT_KINDS = ("薄", "理", "平", "你指定", "未分坑", "坑外")
+_ABSORB_HINT_HEAD_RE = re.compile(r"^\s*【(薄|理|平|你指定|未分坑|坑外)】\s*(.*)$")
+
+
+def parse_absorb_hints(text: str) -> dict:
+    """把吸收写法按【薄】【理】【平】【你指定】【未分坑】【坑外】拆成字典。
+
+    小节可以跨多行；认不出的行归到当前小节；没有小节标题的行直接丢掉。
+    缺的节**不出现在结果里**（调用方各自回落内置默认），绝不抛异常。
+    """
+    out: dict[str, list[str]] = {}
+    cur = ""
+    for line in str(text or "").splitlines():
+        m = _ABSORB_HINT_HEAD_RE.match(line)
+        if m:
+            cur = m.group(1)
+            out.setdefault(cur, [])
+            rest = m.group(2).strip()
+            if rest:
+                out[cur].append(rest)
+            continue
+        if cur and line.strip():
+            out[cur].append(line.strip())
+    return {k: "\n".join(v).strip() for k, v in out.items() if v}
+
+
+def absorb_hints(store=None) -> dict:
+    """按坑写法：模板优先、逐节回落内置（六节各取各的）。
+
+    `store=None` 时只用内置默认（单元测试/纯逻辑调用用）。
+    """
+    base = dict(PIT_WRITING_HINTS)
+    base["未分坑"] = _UNPITTED_HINT
+    base["坑外"] = _OFF_PIT_HINT
+    if store is None:
+        return base
+    from . import task_templates as tt
+    got = parse_absorb_hints(tt.render("synopsis_idea_absorb_hints", store))
+    out = dict(base)
+    out.update({k: v for k, v in got.items() if v})
+    return out
+
 
 def render_feedback(cards: list[dict], device: str = "", base: str = "",
-                    spots=None, judge_note: str = "") -> str:
+                    spots=None, judge_note: str = "", store=None) -> str:
     """把选中的点子渲染成 `synopsis_iter` 的 feedback。
 
     2026-11-26 起**按坑分组**（设计文档 §5.4.1）：每组前面写清这一类坑该怎么写，
     薄处坑要求至少 3 步递进。坑外的卡（pit=0）与未分坑的旧卡各成一组，各有写法。
     `spots` 缺省时退回旧行为（按落点分组）——老批次、老测试不受影响。
+
+    `store`（2026-11-27）：传了就按老板改过的「按坑写法」模板
+    （`synopsis_idea_absorb_hints`）渲染，缺节逐节回落内置；不传用内置默认。
 
     落点为空时把「所有已有段落」都算可动范围——否则模型会以为哪儿都不许碰。
 
@@ -3375,6 +3367,7 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
     空串 = 不注入（一期路径与「没请裁判」的批次行为完全不变）。
     """
     cards = [c for c in (cards or []) if c and not is_superseded_card(c)]
+    hints = absorb_hints(store)
     if not cards:
         return ""
     spots_data = normalize_spots(spots) if spots else {"core": "", "keep": "", "pits": []}
@@ -3441,14 +3434,15 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
             unknown = key == "?"
             if off:
                 head = f"【坑外点子（pit=0）】共 {len(members)} 条"
-                hint = _OFF_PIT_HINT
+                hint = hints.get("坑外") or _OFF_PIT_HINT
             elif unknown:
                 head = f"【未分坑（坑号对不上已勾选的坑）】共 {len(members)} 条"
-                hint = _UNPITTED_HINT
+                hint = hints.get("未分坑") or _UNPITTED_HINT
             else:
                 head = (f"【{pit.get('id')} {pit.get('kind')} · {pit.get('title')}"
                         f"】共 {len(members)} 条")
-                hint = PIT_WRITING_HINTS.get(str(pit.get("kind")), _UNPITTED_HINT)
+                hint = (hints.get(str(pit.get("kind") or ""))
+                        or hints.get("未分坑") or _UNPITTED_HINT)
             lines = [head]
             if pit.get("anchor"):
                 lines.append(f"底稿原句：{pit['anchor']}")
@@ -3564,14 +3558,17 @@ def _grams(text: str, n: int = 2) -> set[str]:
     return {s[i:i + n] for i in range(len(s) - n + 1)}
 
 
-def keyword_hit(cards, section_text: str) -> bool:
+def keyword_hit(cards, section_text: str, *, probe=None) -> bool:
     """所选填法的关键词是否出现在这一段里（二元组覆盖率，不需要分词）。
 
     - 标题覆盖率 ≥ 0.5 算命中（标题短，措辞差一点就算换了说法）；
     - 正文覆盖率 ≥ 0.15 算命中（正文长，能重合这么多说明确实用了这条）；
     - 这一段为空 → 不命中。
+
+    `probe`（2026-11-28）：预切好的二元组集合，同一行被多个坑重复核对时
+    省得反复 `_grams`（`verify_pits` 里新增段落列表对每个坑都要扫一遍）。
     """
-    probe = _grams(section_text)
+    probe = probe if probe is not None else _grams(section_text)
     if not probe:
         return False
     for card in cards or []:
@@ -3621,13 +3618,32 @@ def _scope_text(text: str, scope: str) -> str:
     return str(text or "")
 
 
+def _added_paras(base: str, new: str) -> list[str]:
+    """新稿里「新增或改写」的行（norm_text 后底稿里没有的），按行返回原文。
+
+    2026-11-28 老板定调：点子允许不改原段、直接写成新段落，逐坑验收不能把
+    「找到对应段落」当前提——先在这些新增内容里找填法关键词，写进去了就算填上。
+    总纲一段通常就是一行，按行切分即可；没动的行 norm 后与底稿相同，自动排除。
+    """
+    old_set = {t for t in (norm_text(ln) for ln in str(base or "").splitlines()) if t}
+    out = []
+    for ln in str(new or "").splitlines():
+        t = norm_text(ln)
+        if t and t not in old_set:
+            out.append(ln)
+    return out
+
+
 def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
     """逐坑验收：吸收稿里「这个坑到底填上了没有」。
 
-    三件事（设计文档 §5.4.2）：
-    ① 该坑对应的段落是否变长（按段落字符数比较）；
-    ② 所选填法的关键词是否出现（`keyword_hit`）；
-    ③ 薄处坑是否出现至少 3 个步骤标记（分号/序号都算）。
+    判定顺序（2026-11-28 重排，原三件事见设计文档 §5.4.2）：
+    ① 先在「新增/改写段落」（`_added_paras`）里找所选填法的关键词——点子允许
+      直接写成新段落，写进去了就算填上，不再要求「找到对应段落并扩写」；
+      薄处坑对实际命中关键词的那段数步骤，≥3 步递进的质量闸保留；
+    ② 新增段落里没有，才退回原三件事：锚句段落是否变长 / 关键词是否出现 /
+      薄处是否 ≥3 步。手填坑（「想挖什么」，没有底稿原句）没有段落可定位，
+      只按关键词报，不再出现「锚句被改写或段落被删」这种对不上号的话。
 
     返回 `[{"id","title","kind","ok","reasons":[...]}]`；**只核对真的选了填法的坑**
     （没选填法的坑本来就没打算动，不参与验收）。一期只标红、不自动重写。
@@ -3643,12 +3659,25 @@ def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
         if pid and pid != "0":
             by_pit.setdefault(pid, []).append(card)
     out: list[dict] = []
+    added = [(ln, _grams(ln)) for ln in _added_paras(base, new)]
     for pit in pits:
         pid = str(pit.get("id") or "")
         mine = by_pit.get(pid) or []
         if not mine:
             continue
         reasons: list[str] = []
+        thin = str(pit.get("kind") or "") == "薄"
+        hit = [(ln, g) for ln, g in added if keyword_hit(mine, ln, probe=g)]
+        if hit:
+            # 填法内容写进新稿了（新段落或扩写段都算；2026-11-28 老板定调）
+            if thin:
+                steps = max(count_steps(ln) for ln, _g in hit)
+                if steps < 3:
+                    reasons.append(f"薄处坑不足 3 步递进（数到 {steps} 处）")
+            out.append({"id": pid, "title": str(pit.get("title") or ""),
+                        "kind": str(pit.get("kind") or ""),
+                        "ok": not reasons, "reasons": reasons})
+            continue
         anchor = str(pit.get("anchor") or "").strip()
         old_sec = _para_at(base, anchor) if anchor else ""
         new_sec = _para_at(new, anchor) if anchor else ""
@@ -3658,7 +3687,8 @@ def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
             old_sec = _scope_text(base, scope)
             new_sec = _scope_text(new, scope)
         if not new_sec:
-            reasons.append("没找到这个坑对应的段落（锚句被改写或段落被删）")
+            reasons.append("所选填法的关键词没出现在新总纲里"
+                           + ("，锚句所在的段落也没找到" if anchor else ""))
         else:
             if len(new_sec) <= len(old_sec) + 4:
                 reasons.append(f"这一段没有变长（{len(old_sec)} → {len(new_sec)} 字）")
@@ -3846,7 +3876,10 @@ def conflict_check(selected: list[dict]) -> tuple[str, list[str]]:
     - 同一作用面 + 都「替换」→ error（模型会把两段互相覆盖，谁也落不了地）
     - 同一作用面 + 一替换一强化 → warn（可能被合并改写，效果打折）
     - 不同作用面 → 通过
-    - 超过 5 条 → warn（一次塞太多，模型顾此失彼，丢内容概率陡增）
+
+    2026-11-27 六期 b：**条数本身不再报警**。原来「一次 >5 条」会 warn「偏多，
+    会自动分批（每批最多 4 条）」，老板实测勾十几条一次发完全没问题，
+    分批已取消（`idea_workbench_page.MAX_ABSORB_HINT = 0`）→ 这条提醒连同上限一起删。
     """
     notes: list[str] = []
     level = ""
@@ -3864,9 +3897,6 @@ def conflict_check(selected: list[dict]) -> tuple[str, list[str]]:
         elif "替换" in rels and "强化" in rels:
             notes.append(f"{scope} 同时有「替换」和「强化」，可能被合并改写，效果会打折")
             level = level or "warn"
-    if len(selected or []) > 5:
-        notes.append(f"一次吸收 {len(selected)} 个点子偏多，会自动分批改写（每批最多 4 条）")
-        level = level or "warn"
     return level, notes
 
 
