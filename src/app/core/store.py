@@ -20,7 +20,8 @@ from . import db
 from .global_store import GlobalStore, GLOBAL_SETTING_KEYS
 from .outline_fields import effective_field_defs
 from .chapter_outline import legacy_outline_text
-from .dual_rules import chapter_split_block_reason, normalize_book_title
+from .dual_rules import (chapter_split_block_reason, normalize_book_title,
+                         volume_replace_block_reason)
 from .recall import norm as lore_norm
 
 # 章节状态机
@@ -42,6 +43,12 @@ _SPLIT_GUARD_SQL = (
     " ORDER BY s.version DESC LIMIT 1) AS mem_version"
     " FROM chapters c WHERE c.id=?"
 )
+
+# 整卷替换守卫：同一份计数列按卷取旧章（volume_replace_reason / replace_volume_chapters 用）。
+# 从 _SPLIT_GUARD_SQL 切片派生，改下游计数列只改上面一处。
+_VOLUME_GUARD_SQL = (_SPLIT_GUARD_SQL[:-len(" FROM chapters c WHERE c.id=?")]
+                     + " FROM chapters c WHERE c.volume_id=? AND c.deleted=0"
+                       " ORDER BY c.order_index, c.id")
 
 # 设定分类（修订版精简：角色/地点/物品/术语）
 LORE_CATEGORIES = ["角色", "地点", "物品", "术语"]
@@ -1861,6 +1868,75 @@ class ProjectStore(QObject):
         if not row:
             return "章节已不存在"
         return chapter_split_block_reason(row)
+
+    def volume_replace_reason(self, volume_id: int) -> str:
+        """本卷旧章能否整卷替换（空串=可替换）。
+
+        UI 预检与 replace_volume_chapters 落库共用同一判据
+        （dual_rules.volume_replace_block_reason），避免确认框走完才被拒。
+        """
+        rows = self._rows(_VOLUME_GUARD_SQL, (volume_id,))
+        return volume_replace_block_reason(rows)
+
+    def replace_volume_chapters(self, volume_id: int, chapters: list[dict]) -> list[dict]:
+        """整卷替换：旧章全部软删进回收站，新章占用旧章在全书中的原位置。
+
+        chapters = [{"title", "content"/"outline_content", "target_words"?}, ...]，
+        与拆章同款清洗（空章拒绝）。任何旧章已往下游走（锁定/细化/细纲块/正文/
+        分批/记忆快照）即拒绝，判据与 volume_replace_reason 同源；本卷无旧章时
+        等价于追加（与 add_chapter 同口径）。AI 切分、手动粘贴、自动模式共用
+        这一条落地链。事务内完成软删、插入与全书存活章 order_index 重排 1..n，
+        提交后发一次 chapters_changed，返回新建章的完整 dict 列表。
+        """
+        if not isinstance(chapters, list) or not chapters:
+            raise ValueError("切分结果为空")
+        cleaned: list[dict] = []
+        for ch in chapters:
+            if not isinstance(ch, dict):
+                raise ValueError("切分结果里有格式不正确的章节")
+            title = str(ch.get("title") or "").strip() or "未命名章节"
+            # 兼容两种键：识别链产出 content，其余调用方可能直接给 outline_content
+            content = str(ch.get("outline_content") or ch.get("content") or "").strip()
+            if not content:
+                raise ValueError("切分结果里有空章节，已取消")
+            cleaned.append({"title": title, "outline_content": content,
+                            "target_words": _to_int(ch.get("target_words"), 3000)})
+
+        new_ids: list[int] = []
+        with self._transaction():
+            old_rows = self.conn.execute(_VOLUME_GUARD_SQL, (volume_id,)).fetchall()
+            reason = volume_replace_block_reason([dict(r) for r in old_rows])
+            if reason:
+                raise ValueError(reason)
+            book_rows = self.conn.execute(
+                "SELECT id FROM chapters WHERE deleted=0 ORDER BY order_index, id"
+            ).fetchall()
+            book_ids = [int(r["id"]) for r in book_rows]
+            # 新章起点：第一本卷旧章的原位置；本卷无旧章 = 追加到全书末尾
+            pos = len(book_ids)
+            if old_rows:
+                pos = book_ids.index(int(old_rows[0]["id"]))
+
+            now = db.now()
+            for old in old_rows:
+                self.conn.execute(
+                    "UPDATE chapters SET deleted=1, deleted_at=? WHERE id=?",
+                    (now, int(old["id"])))
+            for ch in cleaned:
+                cur = self.conn.execute(
+                    "INSERT INTO chapters(order_index,volume_id,status,title,target_words,"
+                    " outline_content,outline_draft,outline_refined,outline_locked,"
+                    " created_at,updated_at) VALUES(0,?,?,?,?,?,?,0,0,?,?)",
+                    (volume_id, "有大纲", ch["title"], ch["target_words"],
+                     ch["outline_content"], ch["outline_content"], now, now))
+                new_ids.append(int(cur.lastrowid))
+            ordered = (book_ids[:pos] + new_ids
+                       + book_ids[pos + len(old_rows):])
+            for order_index, cid in enumerate(ordered, start=1):
+                self.conn.execute("UPDATE chapters SET order_index=? WHERE id=?",
+                                  (order_index, cid))
+        self.chapters_changed.emit()
+        return [self.get_chapter(cid) for cid in new_ids]
 
     def split_chapter(self, chapter_id: int, parts: list[dict]) -> list[dict]:
         """按序号点把一章拆成多章：原章保留第一段，其余插入其后。

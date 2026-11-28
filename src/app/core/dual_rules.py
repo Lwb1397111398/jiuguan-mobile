@@ -85,35 +85,95 @@ def rewrite_locked_reason(block: dict | None) -> str:
     return ""
 
 
+def _chapter_downstream_key(chapter: dict | None) -> str:
+    """单章「是否已往下游走」的判据唯一源；返回空串表示干净。
+
+    拆章（chapter_split_block_reason）与整卷替换（volume_replace_block_reason）
+    共用这一份条件，改下游判据只改这里。key 含义：
+    missing/deleted/locked/refined/status/blocks/text/batch/mem。
+    """
+    if not chapter:
+        return "missing"
+    if chapter.get("deleted"):
+        return "deleted"
+    if chapter.get("outline_locked"):
+        return "locked"
+    if chapter.get("outline_refined"):
+        return "refined"
+    status = str(chapter.get("status") or "未规划")
+    if status not in ("未规划", "有大纲"):
+        return "status"
+    if int(chapter.get("block_count") or 0):
+        return "blocks"
+    text_count = chapter.get("text_count")
+    if text_count is None:
+        text_count = chapter.get("done_count") or 0
+    if int(text_count or 0):
+        return "text"
+    if int(chapter.get("batch_count") or 0):
+        return "batch"
+    if int(chapter.get("mem_count") or 0) or chapter.get("mem_version") is not None:
+        return "mem"
+    return ""
+
+
 def chapter_split_block_reason(chapter: dict | None) -> str:
     """章节能否按序号点拆章；返回空串表示可拆。
 
     拆章只允许「还没往下游走」的章：已锁定/已细化/已有细纲块/正文（含草稿）/
     分批工作区/记忆快照的章一律拒绝。原因由桌面卡片、store 事务与手机端共用，
-    避免 UI 允许点、落库时才炸。
+    避免 UI 允许点、落库时才炸。条件判据见 _chapter_downstream_key。
     """
-    if not chapter:
+    key = _chapter_downstream_key(chapter)
+    if key == "":
+        return ""
+    if key == "missing":
         return "章节不存在"
-    if chapter.get("deleted"):
+    if key == "deleted":
         return "章节已在回收站，不能拆章。"
-    if chapter.get("outline_locked"):
+    if key == "locked":
         return "本章大纲已锁定，不能拆章。"
-    if chapter.get("outline_refined"):
+    if key == "refined":
         return "本章大纲已细化，不能拆章（拆出的新章没有对应细纲，无法自动分配）。"
     status = str(chapter.get("status") or "未规划")
-    if status not in ("未规划", "有大纲"):
+    if key == "status":
         return f"本章状态为「{status}」，已进入细纲/写作/归档阶段，不能拆章。"
-    if int(chapter.get("block_count") or 0):
+    if key == "blocks":
         return f"本章已有 {int(chapter.get('block_count') or 0)} 个细纲块，不能拆章。"
-    text_count = chapter.get("text_count")
-    if text_count is None:
-        text_count = chapter.get("done_count") or 0
-    if int(text_count or 0):
+    if key == "text":
         return "本章已有正文内容（含草稿），不能拆章。"
-    if int(chapter.get("batch_count") or 0):
+    if key == "batch":
         return "本章还有分批正文/改写草稿，不能拆章；请先清理分批工作区。"
-    if int(chapter.get("mem_count") or 0) or chapter.get("mem_version") is not None:
-        return "本章已有记忆快照（已归档），不能拆章。"
+    return "本章已有记忆快照（已归档），不能拆章。"
+
+
+def volume_replace_block_reason(old_chapters) -> str:
+    """本卷旧章能否整卷替换（重新切分=删旧章换新章）；返回空串表示可替换。
+
+    判据与拆章同源（_chapter_downstream_key）：旧章里任何一章已往下游走
+    （锁定/细化/细纲块/正文含草稿/分批工作区/记忆快照）都拒绝整卷替换——
+    这是老板重切时最容易误毁的成果，真要重切先把不要的章手动删进回收站。
+    返回第一条命中章的人话原因（带章序与章名）。已在回收站的章跳过不计。
+    """
+    for ch in old_chapters or []:
+        key = _chapter_downstream_key(ch)
+        if key in ("", "deleted"):
+            continue
+        no = ch.get("order_index")
+        title = str(ch.get("title") or "").strip() or "未命名章节"
+        pos = f"第{no}章「{title}」" if no else f"「{title}」"
+        detail = {
+            "missing": "已不存在",
+            "locked": "大纲已锁定",
+            "refined": "大纲已细化",
+            "status": f"状态为「{ch.get('status')}」，已进入细纲/写作/归档阶段",
+            "blocks": f"已有 {int(ch.get('block_count') or 0)} 个细纲块",
+            "text": "已有正文内容（含草稿）",
+            "batch": "还有分批正文/改写草稿",
+            "mem": "已有记忆快照（已归档）",
+        }.get(key, "已有下游成果")
+        return (f"{pos}{detail}，不能整卷替换。确实要重切，请先把不要的章"
+                f"删进回收站再重新切分；只改章内内容请用「迭代本卷切分」。")
     return ""
 
 

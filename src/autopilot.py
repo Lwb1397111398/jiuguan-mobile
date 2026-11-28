@@ -642,9 +642,9 @@ class AutoPilot:
                 if err:
                     raise ValueError(err)
                 vol = step["volume"]
-                for c in chapters:
-                    store.add_chapter({**c, "status": "有大纲",
-                                       "volume_id": vol["id"]})
+                # 落库统一走整卷替换（2026-11-28）：自动模式只切空卷，空卷=追加，
+                # 行为不变，口径与桌面统一（同一条落地链，防竞态堆积）。
+                store.replace_volume_chapters(vol["id"], chapters)
             elif kind == "outline":
                 ch = store.get_chapter(step["chapter"]["id"])
                 # 空壳大纲门槛与桌面同源（MIN_OUTLINE_CHARS=200）：只回标题/一段

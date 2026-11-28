@@ -2331,8 +2331,21 @@ class WritingPage:
                          title="分卷切章", on_done=on_done, on_started=on_started)
 
     def _confirm_chapters(self, vol: dict, chapters: list, title: str = "切分结果"):
-        """切章/粘贴结果确认：勾选后写入（AI 切分与粘贴共用，title 只改标题行）。"""
+        """切章/粘贴结果确认：勾选后写入（AI 切分与粘贴共用，title 只改标题行）。
+
+        重新切分=整卷替换（与桌面同源，2026-11-28）：本卷已有旧章时，确认写入后
+        旧章全部软删进回收站、新章顶到原位置，统一走 store.replace_volume_chapters
+        （守卫判据 dual_rules.volume_replace_block_reason 两端同一份）；旧章已有
+        细纲/正文/记忆成果则弹窗前就拒绝并提示。
+        """
         store = self.session.store
+        old = [c for c in store.list_chapters()
+               if (c.get("volume_id") or 0) == (vol.get("id") or 0)]
+        if old:
+            reason = store.volume_replace_reason(vol["id"])
+            if reason:
+                toast(self.page, f"无法整卷替换：{reason}", error=True)
+                return
         checks = [ft.Checkbox(label=f"{c.get('title', '')}", value=True) for c in chapters]
 
         def _write(ev):
@@ -2341,18 +2354,22 @@ class WritingPage:
             if not picked:
                 toast(self.page, "未勾选任何章节", error=True)
                 return
-            for c in picked:
-                store.add_chapter({**c, "status": "有大纲", "volume_id": vol["id"]})
+            store.replace_volume_chapters(vol["id"], picked)
             self._vol_open_ids.add(vol["id"])
-            toast(self.page, f"第{vol.get('order_index')}卷已写入 {len(picked)} 章")
+            if old:
+                toast(self.page, f"第{vol.get('order_index')}卷已整卷替换："
+                                 f"旧 {len(old)} 章进回收站，写入 {len(picked)} 章")
+            else:
+                toast(self.page, f"第{vol.get('order_index')}卷已写入 {len(picked)} 章")
             self.refresh()
 
         def _cancel(ev):
             self.page.pop_dialog()
+        head = (f"{title}（{len(chapters)} 章，确认后整卷替换旧 {len(old)} 章）" if old
+                else f"{title}（{len(chapters)} 章，勾选要写入的）")
         self.page.show_dialog(ft.BottomSheet(
             content=ft.Container(ft.Column([
-                ft.Text(f"{title}（{len(chapters)} 章，勾选要写入的）", size=15,
-                        weight=ft.FontWeight.BOLD),
+                ft.Text(head, size=15, weight=ft.FontWeight.BOLD),
                 ft.Column(checks, scroll=ft.ScrollMode.AUTO, height=340),
                 ft.Row([ft.TextButton("取消", on_click=_cancel),
                         ft.FilledButton("写入", on_click=_write)],
