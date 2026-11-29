@@ -3388,6 +3388,10 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
     `judge_note`（2026-11-27 二期 B）：老板**编辑过**的裁判汇总，原样贴在卡片之前。
     它是最硬的方向指令（哪条采纳、哪条否决、哪个坑还缺），所以放在最前面；
     空串 = 不注入（一期路径与「没请裁判」的批次行为完全不变）。
+
+    规则 4（2026-11-29 老板改口径）：不再写死「不得新增分卷」——卷数听老板的：
+    插话明确要求加卷/拆卷就照办（新卷号连续顺延），老板没提卷数就保持原卷数。
+    程序侧 `check_base_intact` 同步放开「新增卷」（丢卷/清空/缩水照旧拦）。
     """
     cards = [c for c in (cards or []) if c and not is_superseded_card(c)]
     hints = absorb_hints(store)
@@ -3414,8 +3418,8 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
             lines.append(f"   填法类型：{card['kind']}")
         if card.get("gain"):
             lines.append(f"   效果：{card['gain']}")
-        if card.get("one_line"):
-            lines.append(f"   一句话：{card['one_line']}")
+        # 「一句话」不再发给总纲修改员（2026-11-29 老板定调）：它要么是正文首句
+        # （normalize_card 缺省用它补），要么是正文的压缩复述，与「内容」必然重复。
         if card.get("why"):
             lines.append(f"   为什么好玩：{card['why']}")
         body = str(card.get("body") or "").strip()
@@ -3535,7 +3539,9 @@ def render_feedback(cards: list[dict], device: str = "", base: str = "",
     else:
         rules.append("2. 中央装置只有一套。不得引入第二套体系、第二层世界规则。")
     rules.append("3. 不得出现章节级细节（第几章、对白、分镜）。")
-    rules.append("4. 保持原有结构（## 整体层 / ### 分卷N：卷名），不得新增分卷。")
+    rules.append("4. 卷数听老板的：老板插话明确要求加卷/扩卷/拆卷时，按老板要求"
+                 "增删分卷（新卷号从现有末卷连续顺延）；老板没提卷数时保持原有卷数"
+                 "（## 整体层 / ### 分卷N：卷名），不擅自增删分卷。")
     rules.append("5. 薄处坑必须写成至少 3 步递进（每步有时间或手段上的推进），"
                  "不许一句「受刑更惨烈」带过。")
     rules.append("6. 不得新增有名有姓的角色；不得另起支线。")
@@ -3828,9 +3834,13 @@ def same_volume_structure(a: str, b: str) -> bool:
 def check_base_intact(base: str, new: str, *, min_ratio: float = 0.85) -> tuple[bool, str]:
     """硬闸②：新稿有没有把底稿写残。返回 (是否通过, 说明)。
 
-    只拦**灾难**（丢卷 / 卷变空 / 整体层丢了 / 缩水 15% / 卷数变了），
-    不拦「未点到的段落被微调」——模型为了前后一致常常必须微调，硬拦会把能用的稿子
-    打成废稿。那种情况交给软闸 `section_deltas` 在差异窗里显式列出来。
+    只拦**灾难**（丢卷 / 卷变空 / 整体层丢了 / 缩水 15%），不拦「未点到的段落被
+    微调」——模型为了前后一致常常必须微调，硬拦会把能用的稿子打成废稿。那种情况
+    交给软闸 `section_deltas` 在差异窗里显式列出来。
+
+    **新增卷放行**（2026-11-29 老板改口径）：不再有卷数闸——底稿每一卷都必须还在
+    （丢卷闸），卷数变多（扩卷/拆卷，新卷号顺延）是合法结果；卷数变少必然触发
+    丢卷闸。清空/缩水两道闸同样照旧。
     """
     base = (base or "").strip()
     new = (new or "").strip()
@@ -3846,9 +3856,6 @@ def check_base_intact(base: str, new: str, *, min_ratio: float = 0.85) -> tuple[
         missing = [i for i in b_map if i not in n_map]
         if missing:
             return False, "新稿丢了分卷" + "、".join(str(i) for i in sorted(missing))
-        if set(b_map) != set(n_map):
-            return False, (f"卷数变了：底稿 {sorted(b_map)} → 新稿 {sorted(n_map)}"
-                           f"（工作台不加卷也不删卷）")
         for i, vol in b_map.items():
             before = (vol.get("content") or "").strip()
             after = (n_map.get(i, {}).get("content") or "").strip()

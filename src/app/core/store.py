@@ -986,6 +986,48 @@ class ProjectStore(QObject):
             self.volumes_changed.emit()
         return res
 
+    def ensure_volume_rows_from_synopsis(self) -> int:
+        """总纲分卷段比库多时（吸收扩卷后），为尾部缺段补建分卷行，返回新建行数。
+
+        `_resync_volumes_from_synopsis` 按「库中第几卷 ↔ 总纲分卷N」**位置**比对，
+        只回写已有行——总纲新增的段不会有分卷行，分卷页/章节系统看不到那几卷。
+        这里按位置给尾部缺的段补建行（卷名+概要取自总纲段）；只补**尾部**，
+        中间缺段说明结构错位（该走编排台/老板确认），静默补行只会掩盖问题。
+        **不碰已有行**（`sync_volumes_from_synopsis` 会无条件用总纲段覆盖卷名，
+        把分卷迭代改过、resync 刻意保留的卷名冲掉，所以这里不用它）。
+        总纲缺失/不可解析/段数不多于库 → 返回 0、什么都不动。
+        """
+        from .pipeline import Pipeline  # 延迟导入避免循环依赖
+        s = self.current_synopsis()
+        if not s or not (s.get("content") or "").strip():
+            return 0
+        secs = {int(v.get("index") or 0): v
+                for v in (Pipeline.parse_synopsis_volumes(s["content"]).get("volumes") or [])}
+        if not secs:
+            return 0
+        rows = self.list_volumes()
+        max_seg = max(secs)
+        if max_seg <= len(rows):
+            return 0
+        created = 0
+        with self._transaction():
+            for i in range(len(rows) + 1, max_seg + 1):
+                seg = secs.get(i)
+                if seg is None:
+                    continue
+                created_at = db.now()
+                maxidx = self._one("SELECT COALESCE(MAX(order_index),0) AS m FROM volumes")
+                order = int(maxidx["m"]) + 1 if maxidx else 1
+                self.conn.execute(
+                    "INSERT INTO volumes(order_index,title,summary,target_chapters,"
+                    "created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                    (order, (seg.get("title") or "").strip(),
+                     (seg.get("content") or "").strip(), None, created_at, created_at))
+                created += 1
+        if created:
+            self.volumes_changed.emit()
+        return created
+
     def _reconcile_sections(self, content: str, rows: list) -> str | None:
         """兜底：总纲段数与分卷库不一致时，尾部补齐/裁掉，段体逐字不动。"""
         from .pipeline import Pipeline  # 延迟导入避免循环依赖
