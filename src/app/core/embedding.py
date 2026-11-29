@@ -98,9 +98,15 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 def load_embed_config(store) -> dict | None:
     """从项目库读嵌入配置（经 GLOBAL_SETTING_KEYS 转发到全局库）。
 
+    开关未开 / 任一项缺失 → None（与 load_rerank_config 同款判据顺序）。
+    开关关掉 = 语义层整体停用：召回退回词面路径、归档不建向量索引、
+    文风审校跳过语义查重，不再发嵌入请求（服务商维护期不再弹失败提醒）。
     返回 {"base_url", "api_key"(已解密), "model"}；任一缺失返回 None。
     """
     try:
+        enabled = str(store.get_setting("embed_enabled", "1") or "1").strip()
+        if enabled != "1":
+            return None
         base_url = (store.get_setting("embed_base_url", "") or "").strip()
         model = (store.get_setting("embed_model", "") or "").strip()
         key_enc = (store.get_setting("embed_api_key", "") or "").strip()

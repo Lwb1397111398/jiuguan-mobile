@@ -156,6 +156,9 @@ def check_embed_partial(store) -> dict | None:
     三项全空 = 未配置可选功能，不算问题；三项全齐交给真实调用结果说话。
     """
     try:
+        # 开关已关：语义层停用是用户主动选择，配置不完整不再算提醒（2026-11-28）
+        if str(store.get_setting("embed_enabled", "1") or "1").strip() != "1":
+            return None
         url = (store.get_setting("embed_base_url", "") or "").strip()
         model = (store.get_setting("embed_model", "") or "").strip()
         key_enc = (store.get_setting("embed_api_key", "") or "").strip()

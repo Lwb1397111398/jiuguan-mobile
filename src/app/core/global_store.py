@@ -57,6 +57,7 @@ GLOBAL_SETTING_DEFAULTS = {
     # 以后升级内置文案老用户永远跟不上（留空 = 用内置默认，与 draft_checklist_* 同惯例）。
     "deai_enabled": "1",                 # 0=不注入；只写 "1"/"0"，绝不写空串（if v: 判空会回退默认）
     "deai_text": "",                     # 用户自定义护栏文案；空 = 用内置 DEAI_DEFAULT_TEXT
+    "embed_enabled": "1",                # 嵌入开关：0 关 / 1 开（服务商维护/关机时临时关掉，召回退回词面路径，不再弹失败提醒）
     "embed_base_url": "",                # 嵌入（向量）接口地址：文风审校语义查重 + 记忆语义检索
     "embed_api_key": "",                 # 嵌入接口 API Key（密文存储）
     "embed_model": "",                   # 嵌入模型名

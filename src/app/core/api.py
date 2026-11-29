@@ -16,6 +16,8 @@ from typing import Callable
 
 import requests
 
+from .cert_bundle import is_bundle_error as _ca_bundle_error
+from .cert_bundle import refresh as _ca_bundle_refresh
 from . import reasoning as _reasoning
 from .throttle import acquire as _throttle_acquire
 from .throttle import wait_gap as _throttle_wait_gap
@@ -71,13 +73,23 @@ def _request_with_proxy_fallback(http_call, url, **kw):
     残留环境变量）而该端口无程序监听时，requests 默认 trust_env 会读环境变量，
     所有 AI 请求先撞本地死端口 →「WinError 10061 被对方计算机积极拒绝」，
     表面上像服务方拒绝，实为本地代理死端口。只对 ProxyError（代理本身连不上）
-    触发直连重试：代理活着的用户请求正常走代理，完全不受影响。"""
+    触发直连重试：代理活着的用户请求正常走代理，完全不受影响。
+
+    证书文件丢失自愈（2026-11-29）：requests 的证书包缺失报错是**裸 OSError**
+    （非 RequestException 子类），掉进 except OSError 分支；数据目录的证书副本
+    若又被删，refresh(force=True) 从解压目录重新落地一次后原样重发，只此一次。
+    先查 ProxyError 再查 OSError：ProxyError 也是 OSError 子类，顺序反了会把
+    死代理直连兜底吞掉。"""
     try:
         return http_call(url, **kw)
     except requests.exceptions.ProxyError:
         kw = dict(kw)
         kw["proxies"] = {"http": None, "https": None}
         return http_call(url, **kw)
+    except OSError as e:
+        if _ca_bundle_error(e) and _ca_bundle_refresh(force=True):
+            return http_call(url, **kw)
+        raise
 
 
 # ---------------- 工具交稿（2026-11-21，复刻酒馆 SPreset 报文）----------------
@@ -1356,6 +1368,13 @@ class LLMClient:
                 # 任意异常：这属于主动中断而非解析失败，返回已生成部分
                 if self._aborted or (stop_event is not None and stop_event.is_set()):
                     return _ret(ok=True, status="stopped", error="")
+                if _ca_bundle_error(e):
+                    # 走到这说明请求封装里的自愈重发也没救回来（源证书也没了）：
+                    # 给人话指向，不再误报「响应解析失败」
+                    raise ApiError(
+                        "HTTPS 根证书文件丢失，自动修复失败：请重启程序"
+                        "（重启会重新解压一份证书；新版启动时会把证书复制到数据"
+                        "目录，之后不再依赖临时目录）")
                 raise ApiError(f"响应解析失败：{e}")
         # 流式拿到了连接却 0 字 → 自动降级为非流式再试一次（独立于网络重试，retries=0 也生效）。
         # 不降级的三种情况：①用户停止/abort（再发一次只会重新挂起，非流式路径无法被 abort 中断）；
@@ -1511,6 +1530,9 @@ class LLMClient:
         except (requests.RequestException, TimeoutError) as e:
             return {"ok": False, "models": [], "message": f"网络错误：{e}"}
         except Exception as e:
+            if _ca_bundle_error(e):
+                return {"ok": False, "models": [], "message":
+                        "HTTPS 根证书文件丢失，自动修复失败：请重启程序再试"}
             return {"ok": False, "models": [], "message": f"响应解析失败：{e}"}
 
         items = obj

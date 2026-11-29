@@ -3242,7 +3242,7 @@ class ProjectStore(QObject):
         from .memory_service import memory_units  # 局部导入（memory_service 反向依赖本模块）
         embed = load_embed_config(self)
         if not embed:
-            raise RuntimeError("尚未配置嵌入（向量）模型，请先到「设置 → 模型与嵌入」配置")
+            raise RuntimeError("嵌入模型未启用：可能没配置，或「设置 → 嵌入与重排」里的开关被关掉了")
         rebuilt = 0
         for s in self.memory_chain():
             if s.get("stale"):
