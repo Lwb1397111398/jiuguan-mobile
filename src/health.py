@@ -99,8 +99,10 @@ def banner(page, session, on_refresh=None):
                 except Exception:
                     return ""
 
-            # 嵌入：三项全空 = 没在用语义检索，不算问题也不测
-            if any(setting(k) for k in ("embed_base_url", "embed_model", "embed_api_key")):
+            # 嵌入：三项全空 = 没在用语义检索，不算问题也不测；开关已关同样不测（2026-11-28）
+            if setting("embed_enabled") == "0":
+                clear_issue("embed_call")
+            elif any(setting(k) for k in ("embed_base_url", "embed_model", "embed_api_key")):
                 cfg = load_embed_config(store)
                 if not cfg:
                     parts.append("嵌入接口配置不完整（地址/模型/密钥）")

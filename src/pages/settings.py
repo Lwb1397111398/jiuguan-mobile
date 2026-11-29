@@ -432,6 +432,10 @@ class SettingsPage:
         self._widgets["embed_api_key"] = self._embed_key
         embed = self._card("嵌入接口（语义检索 / 语义查重）", [
             hint("可选功能：不填则不做语义检索，其余功能不受影响。"),
+            # 嵌入开关（2026-11-28）：服务商维护/关机时临时关掉，不再发嵌入请求、不再弹失败提醒
+            self._sw("g", "embed_enabled", "启用嵌入模型",
+                     g("embed_enabled", "1") == "1",
+                     "服务商维护/关机时可临时关掉；关掉后语义检索/语义查重暂停，恢复后重新打开即可"),
             T.field_group(self._embed_url, "接口地址"),
             T.field_group(self._embed_key, "API Key",
                           "已保存则留空（留空 = 不修改）"),
