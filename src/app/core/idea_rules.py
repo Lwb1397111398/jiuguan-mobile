@@ -3660,13 +3660,16 @@ def _added_paras(base: str, new: str) -> list[str]:
 def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
     """逐坑验收：吸收稿里「这个坑到底填上了没有」。
 
-    判定顺序（2026-11-28 重排，原三件事见设计文档 §5.4.2）：
+    判定顺序（三层递进，2026-11-29 放宽；原三件事见设计文档 §5.4.2）：
     ① 先在「新增/改写段落」（`_added_paras`）里找所选填法的关键词——点子允许
       直接写成新段落，写进去了就算填上，不再要求「找到对应段落并扩写」；
       薄处坑对实际命中关键词的那段数步骤，≥3 步递进的质量闸保留；
-    ② 新增段落里没有，才退回原三件事：锚句段落是否变长 / 关键词是否出现 /
-      薄处是否 ≥3 步。手填坑（「想挖什么」，没有底稿原句）没有段落可定位，
-      只按关键词报，不再出现「锚句被改写或段落被删」这种对不上号的话。
+    ② 新增段落里没有，再查锚句段落：是否变长 / 关键词是否出现 / 薄处 ≥3 步；
+    ③ 锚句段落在新稿里对不上号 → 退化为「落点整块」比较：整卷里关键词出现
+      就算填上（2026-11-29 老板口径「允许直接重写总纲」）。触发退化不再要求
+      「底稿里找得到锚句」——坑板记的是建坑时的总纲原句，总纲迭代过就过期
+      （2026-11-29 老板实测误报一片）；手填坑（「想挖什么」，没有底稿原句）
+      也走整卷兜底。整卷没法数步骤，薄处步数闸只在 ①② 有效。
 
     返回 `[{"id","title","kind","ok","reasons":[...]}]`；**只核对真的选了填法的坑**
     （没选填法的坑本来就没打算动，不参与验收）。一期只标红、不自动重写。
@@ -3704,21 +3707,27 @@ def verify_pits(pits, cards, base: str, new: str) -> list[dict]:
         anchor = str(pit.get("anchor") or "").strip()
         old_sec = _para_at(base, anchor) if anchor else ""
         new_sec = _para_at(new, anchor) if anchor else ""
-        if anchor and old_sec and not new_sec:
-            # 锚句被改写掉了：退化为「落点整块」比较，并明确记一条（不一定是错）
-            scope = str(pit.get("scope") or "").strip()
-            old_sec = _scope_text(base, scope)
-            new_sec = _scope_text(new, scope)
+        whole = False
+        if not new_sec:
+            # 锚句在新稿里对不上号：退化为「落点整块」比较（不一定是错）。
+            # 2026-11-29 放宽（老板口径「允许直接重写总纲」）：不再要求「底稿里
+            # 找得到锚句」才退化——坑板记的是建坑时的总纲原句，总纲迭代过就
+            # 过期，过期锚句直接判死是误报；手填坑（没有锚句）也走整卷兜底。
+            old_sec = _scope_text(base, str(pit.get("scope") or ""))
+            new_sec = _scope_text(new, str(pit.get("scope") or ""))
+            whole = True
         if not new_sec:
             reasons.append("所选填法的关键词没出现在新总纲里"
                            + ("，锚句所在的段落也没找到" if anchor else ""))
         else:
-            if len(new_sec) <= len(old_sec) + 4:
+            if not whole and len(new_sec) <= len(old_sec) + 4:
                 reasons.append(f"这一段没有变长（{len(old_sec)} → {len(new_sec)} 字）")
             if not keyword_hit(mine, new_sec):
                 reasons.append("所选填法的关键词没出现")
-            if str(pit.get("kind") or "") == "薄" and count_steps(new_sec) < 3:
-                reasons.append(f"薄处坑不足 3 步递进（数到 {count_steps(new_sec)} 处）")
+            if str(pit.get("kind") or "") == "薄" and not whole:
+                steps = count_steps(new_sec)
+                if steps < 3:
+                    reasons.append(f"薄处坑不足 3 步递进（数到 {steps} 处）")
         out.append({"id": pid, "title": str(pit.get("title") or ""),
                     "kind": str(pit.get("kind") or ""),
                     "ok": not reasons, "reasons": reasons})
