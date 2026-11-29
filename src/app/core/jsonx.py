@@ -424,6 +424,77 @@ def extract_json_list(text: str):
     return None, "JSON 不是数组或对象"
 
 
+def extract_json_list_best(text: str):
+    """提取「最佳」JSON 数组：残稿与重写稿并存时取完整那份，而非第一处命中。
+
+    为什么需要它（2026-11-29 线上事故）：群聊续写把「截断的半份发言」与
+    「模型重写的完整发言」拼进同一条正文后，半份里恰好闭合的散卡对象会先被
+    `_scan_json` 命中并直接返回，后面那份完整的十几张卡数组反而被丢弃——
+    模型明明输出 20 张卡，落库只剩 1 张。
+
+    做法：扫描**所有**最外层平衡区间（`_outermost_spans_reordered`），每个先试
+    整体 `json.loads`——「整体合法」优先、同级取元素多的一组；整体全失败再
+    截断抢救（对每个 `[` 起点都试，取元素最多的一组）。
+    """
+    src = _clean_think_for_json(text or "")
+    if not src.strip():
+        return None, "输出为空"
+    t = json_region(src)
+    best_key = None
+    best_items = None
+    try:
+        spans = _outermost_spans_reordered(t)
+    except Exception:
+        spans = []
+    for s, e in spans:
+        frag = t[s:e + 1].strip()
+        if not frag:
+            continue
+        try:
+            obj = json.loads(frag)
+        except Exception:
+            continue
+        if isinstance(obj, list):
+            items = obj
+        elif isinstance(obj, dict):
+            items = [obj]
+        else:
+            continue
+        if not items:
+            continue
+        key = (0 if _prev_nonspace(t, s) in ("[", ",") else 1,
+               len(items))      # (整体合法, 元素数)：合法完整数组恒优先于残稿内层散卡
+        if best_key is None or key > best_key:
+            best_key, best_items = key, items
+    # 截断抢救：所有整体候选都挂在未闭合容器里（残稿内层散卡，best_key[0]==0），
+    # 或压根没有平衡区间（数组断在字符串里）时才跑——有整体合法组时不浪费。
+    if best_key is None or best_key[0] == 0:
+        for i in _array_positions(t):
+            salvaged = _scan_array_items(t[i:])
+            if salvaged and (best_key is None or (0, len(salvaged)) > best_key):
+                best_key, best_items = (0, len(salvaged)), salvaged
+    if best_items is not None:
+        return best_items, None
+    return extract_json_list(text)
+
+
+def _array_positions(t: str) -> list:
+    """所有 `[` 的位置（截断抢救的候选起点）。"""
+    return [i for i, ch in enumerate(t or "") if ch == "["]
+
+
+def _prev_nonspace(t: str, start: int) -> str:
+    """span 起点前最近的一个非空白字符（无则 ""）。
+
+    残稿内层散卡的判据:span 挂在未闭合容器里 → 前面最近非空白是 `[`（数组开头)
+    或 `,`（对象间分隔）。这类 span 是截断残稿的一部分,比较时降级。
+    """
+    for i in range(start - 1, -1, -1):
+        if not t[i].isspace():
+            return t[i]
+    return ""
+
+
 def find_field(obj: dict, *names, default=None):
     """容错取字段：兼容 snake_case/camelCase。"""
     if not isinstance(obj, dict):

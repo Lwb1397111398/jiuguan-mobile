@@ -742,7 +742,8 @@ def parse_cards(text: str) -> dict:
     返回 {"cards": [...], "error": "", "warn": [...]}：
     - 先剥完成标志（`build_bare` 无条件注入「输出完成标志」协议，模型很可能在
       JSON 数组后面补一行【生成完毕】；`ai_task` 链路已剥过一次，这里幂等兜底）；
-    - 再走 `jsonx.extract_json_list`（围栏/前后缀说明/截断抢救/裸词补引号全在里面）；
+    - 再走 `jsonx.extract_json_list_best`（围栏/前后缀说明/截断抢救/裸词补引号全在里面；
+      **残稿散卡与重写完整稿并存时取完整那份**，不取第一处命中——2026-11-29 线上事故）；
     - 解析失败才试一次全角引号抢救（**只换引号，不换全角冒号**——换冒号会伤正文）；
     - 顶层是 {"cards": [...]} 这类包装时展开。
     """
@@ -763,10 +764,10 @@ def parse_cards(text: str) -> dict:
     except Exception:
         return {"cards": [], "error": "JSON 解析模块不可用", "warn": warn}
 
-    items, err = jsonx.extract_json_list(raw)
+    items, err = jsonx.extract_json_list_best(raw)
     if items is None:
         mined = raw.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
-        items, err2 = jsonx.extract_json_list(mined)
+        items, err2 = jsonx.extract_json_list_best(mined)
         if items is not None:
             warn.append("全角引号已自动修正")
             err = None
@@ -2603,33 +2604,40 @@ def _section_text(sections, words) -> str:
 
 
 def _json_array_closed(text: str) -> bool:
-    """粗判 JSON 数组是否闭合（用于给气泡打「被截断」标；不参与解析）。"""
+    """粗判**是否存在闭合的 JSON 数组**（用于给气泡打「被截断」标；不参与解析）。
+
+    拼接稿（截断残稿 + 续写重写份）里第一个 `[` 是残稿的断数组，按第一个 `[`
+    判会把重写份里已完整的数组误判成截断——模型明明重写完了，气泡还挂
+    「没写完」标、亮「续写」按钮（2026-11-29 线上事故）。改为扫所有 `[` 起点，
+    任一闭合即算闭合。
+    """
     s = str(text or "")
     start = s.find("[")
     if start < 0:
         return False
-    depth = 0
-    in_str = False
-    esc = False
-    seen = False
-    for ch in s[start:]:
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-            seen = True
-            if depth <= 0:
-                return seen
+    i = start
+    while i >= 0:
+        depth = 0
+        in_str = False
+        esc = False
+        for ch in s[i:]:
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth <= 0:
+                    return True
+        i = s.find("[", i + 1)
     return False
 
 
